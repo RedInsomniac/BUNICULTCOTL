@@ -1,6 +1,7 @@
 /* MIT - Red Performance F: restore the inactive native time HUD after verified clock recovery. */
 using System;
 using System.Collections;
+using System.IO;
 using System.Linq;
 using MMTools;
 using HarmonyLib;
@@ -27,6 +28,8 @@ namespace COTLMP.Game
             int hudAttempts = 0;
             bool verifyHud = false;
             int lastDay = -1; float lastMinute = -1f, lastMovedAt = -1000f;
+            int lastSeason = int.MinValue, lastWeather = int.MinValue, lastSeasonTs = int.MinValue, lastWinterSev = int.MinValue;
+            float lastSeasonSentAt = -1000f;
             while (true)
             {
                 yield return new WaitForSecondsRealtime(1f);
@@ -34,6 +37,8 @@ namespace COTLMP.Game
                 {
                     quietSince = localQuietSince = frozenSince = -1f;
                     repaired = false; lastDay = -1; lastMinute = -1f; lastMovedAt = -1000f;
+                    lastSeason = lastWeather = lastSeasonTs = lastWinterSev = int.MinValue;
+                    lastSeasonSentAt = -1000f;
                     reportAt = 0f;
                     lastHudWidget = null; lastHudAttempt = -1000f; hudAttempts = 0; verifyHud = false;
                     continue;
@@ -147,12 +152,85 @@ namespace COTLMP.Game
                             Plugin.Logger?.LogInfo($"[CLOCK] Native time indicator activation requested ({hudAttempts}/2); awaiting completion.");
                         }
                     }
+                    if (CultSync.Hosting && SeasonsManager.Active)
+                    {
+                        int curSeason = (int)SeasonsManager.CurrentSeason;
+                        int curWeather = (int)SeasonsManager.CurrentWeatherEvent;
+                        int curTs = SeasonsManager.SeasonTimestamp;
+                        int curSev = SeasonsManager.WinterSeverity;
+                        bool seasonChanged = curSeason != lastSeason || curWeather != lastWeather || curTs != lastSeasonTs || curSev != lastWinterSev;
+                        if (seasonChanged || now - lastSeasonSentAt >= 10f)
+                        {
+                            lastSeason = curSeason; lastWeather = curWeather; lastSeasonTs = curTs; lastWinterSev = curSev;
+                            lastSeasonSentAt = now;
+                            CoopSync.Send(CoopSync.Kind.SeasonWeather, Writer =>
+                            {
+                                Writer.Write(curSeason);
+                                Writer.Write(curWeather);
+                                Writer.Write(curTs);
+                                Writer.Write(curSev);
+                            });
+                        }
+                    }
                 }
                 catch (Exception e)
                 {
                     Plugin.Logger?.LogWarning("[CLOCK] Reading clock state failed: " + e.Message);
                     quietSince = localQuietSince = frozenSince = -1f;
                 }
+            }
+        }
+
+        internal static void OnSeasonWeather(BinaryReader Reader)
+        {
+            int seasonRaw = Reader.ReadInt32();
+            int weatherRaw = Reader.ReadInt32();
+            int timestamp = Reader.ReadInt32();
+            int winterSeverity = Reader.ReadInt32();
+
+            if (!CultSync.Mirror || !SeasonsManager.Active || DataManager.Instance == null)
+                return;
+
+            try
+            {
+                if (SeasonsManager.SeasonTimestamp != timestamp)
+                    SeasonsManager.SeasonTimestamp = timestamp;
+                if (SeasonsManager.WinterSeverity != winterSeverity)
+                    SeasonsManager.WinterSeverity = winterSeverity;
+
+                var hostSeason = (SeasonsManager.Season)seasonRaw;
+                if (SeasonsManager.CurrentSeason != hostSeason)
+                {
+                    bool prevInstant = SeasonsManager.SetSeasonInstant;
+                    SeasonsManager.SetSeasonInstant = true;
+                    try
+                    {
+                        SeasonsManager.SetSeason(hostSeason);
+                    }
+                    finally
+                    {
+                        SeasonsManager.SetSeasonInstant = prevInstant;
+                    }
+                }
+
+                var hostWeather = (SeasonsManager.WeatherEvent)weatherRaw;
+                if (SeasonsManager.CurrentWeatherEvent != hostWeather)
+                {
+                    if (hostWeather == SeasonsManager.WeatherEvent.None)
+                    {
+                        SeasonsManager.StopWeatherEvent();
+                    }
+                    else
+                    {
+                        SeasonsManager.TriggerWeatherEvent(hostWeather, displayName: true);
+                        if (SeasonsManager.CurrentWeatherEvent != hostWeather)
+                            SeasonsManager.CurrentWeatherEvent = hostWeather;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Plugin.Logger?.LogWarning("[CLOCK] Applying host season/weather failed: " + e.Message);
             }
         }
     }

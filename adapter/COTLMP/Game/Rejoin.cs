@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     A friend who comes back goes to the host, with the hearts and gear they had
@@ -218,8 +218,11 @@ namespace COTLMP.Game
         /// <summary>
         /// The friend: the host's save has just come; our lamb is a character of its own, a new one until the host says which
         /// </summary>
+        private static bool CharacterHydrated;
+
         internal static void OnHostSave()
         {
+            CharacterHydrated = false;
             foreach (string Field in CharacterFields)
                 Set(Field, 0f);
             Plugin.Logger?.LogInfo("[COOP] Our character on the host's save starts as a new one until the host tells us ours");
@@ -234,7 +237,12 @@ namespace COTLMP.Game
             while (true)
             {
                 yield return Wait;
-                if (IsHost || !CoopSync.InSession || !HostSave.Playing || DataManager.Instance == null || MMTransition.IsPlaying)
+                if (!CoopSync.InSession || !HostSave.Playing)
+                {
+                    CharacterHydrated = false;
+                    continue;
+                }
+                if (IsHost || !CharacterHydrated || DataManager.Instance == null || MMTransition.IsPlaying)
                     continue;
                 try
                 {
@@ -281,6 +289,7 @@ namespace COTLMP.Game
             Character Ours = Reader.ReadBoolean() ? ReadCharacter(Reader) : null;
             foreach (string Field in CharacterFields)
                 Set(Field, Ours != null && Ours.Values.TryGetValue(Field, out float Value) ? Value : 0f);
+            CharacterHydrated = true;
             ++CharactersPut;
             try
             {
@@ -464,6 +473,24 @@ namespace COTLMP.Game
                     Character Item = ReadCharacter(Reader);
                     if (IsHost && Item.Steam != 0)
                     {
+                        bool incomingAllZero = true;
+                        foreach (float v in Item.Values.Values)
+                        {
+                            if (v != 0f) { incomingAllZero = false; break; }
+                        }
+                        bool existingNonZero = false;
+                        if (incomingAllZero && Item.Day <= 0 && Characters.TryGetValue(Item.Steam, out Character Existing))
+                        {
+                            foreach (float v in Existing.Values.Values)
+                            {
+                                if (v != 0f) { existingNonZero = true; break; }
+                            }
+                        }
+                        if (incomingAllZero && existingNonZero)
+                        {
+                            Plugin.Logger?.LogWarning($"[COOP] Ignored unhydrated all-zero RejoinCharacter for {Item.Steam}");
+                            break;
+                        }
                         Characters[Item.Steam] = Item;
                         if (CharactersSlot < 0)
                             CharactersSlot = SaveAndLoad.SAVE_SLOT;
@@ -524,7 +551,7 @@ namespace COTLMP.Game
 
             string Here = CoopSync.CurrentPlace();
             PlayerFarming Player = PlayerFarming.Instance;
-            if (CoopSync.CurrentRun == 0 || Here == null || !Here.Contains("#") || Player == null)
+            if (CoopSync.CurrentRun == 0 || !CombatRoomPolicy.IsCombatPlace(Here) || Player == null)
             {
                 Plugin.Logger?.LogInfo($"[COOP] Friend {Steam} is in the cult, we aren't in a run: nothing to take them to");
                 return;
@@ -563,7 +590,7 @@ namespace COTLMP.Game
         /// <summary>
         /// Where the host is now (they may go on while we come)
         /// </summary>
-        private static string HostNow(string Told) => RoomSync.PartnerLastPlace != null && RoomSync.PartnerLastPlace.Contains("#") ? RoomSync.PartnerLastPlace : Told;
+        private static string HostNow(string Told) => CombatRoomPolicy.IsCombatPlace(RoomSync.PartnerLastPlace) ? RoomSync.PartnerLastPlace : Told;
 
         private static IEnumerator GoBack(int Run, int Location, string HostPlace, Standing Ours, int Weapon, int WeaponLevel, int Curse, int CurseLevel)
         {
@@ -595,7 +622,7 @@ namespace COTLMP.Game
             while (Floor(CoopSync.CurrentPlace()) != Floor(HostNow(HostPlace)) && Hops < 8 && Time.realtimeSinceStartup < Until)
             {
                 /* The host left the run meanwhile: nobody to go to */
-                if (RoomSync.PartnerLastPlace != null && !RoomSync.PartnerLastPlace.Contains("#"))
+                if (RoomSync.PartnerLastPlace != null && !CombatRoomPolicy.IsCombatPlace(RoomSync.PartnerLastPlace))
                 {
                     Plugin.Logger?.LogWarning("[COOP] Going back: the host left the run on the way");
                     break;

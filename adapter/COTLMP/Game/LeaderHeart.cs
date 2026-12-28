@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     A leader's heart is taken once, for both players
@@ -10,6 +10,7 @@
 using HarmonyLib;
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using UnityEngine;
@@ -32,9 +33,11 @@ namespace COTLMP.Game
     {
         private static readonly FieldInfo HeartEnabled = AccessTools.Field(typeof(Interaction_MonsterHeart), "Enabled");
         private static readonly MethodInfo HeartTaken = AccessTools.Method(typeof(Interaction_MonsterHeart), "HeartHasBeenTaken");
+        private static readonly FieldInfo HeartOnInteraction = AccessTools.Field(typeof(Interaction_MonsterHeart), "OnInteraction");
 
         /* Where the partner took a heart that isn't out here yet */
         private static string Pending;
+        private static readonly HashSet<string> TakenPlaces = new();
 
         /* Counters for the test harness report */
         internal static int Sent, Received, Applied;
@@ -47,8 +50,13 @@ namespace COTLMP.Game
             string Place = Reader.ReadString();
             ++Received;
             Plugin.Logger?.LogInfo($"[COOP] The partner took the leader's heart in {Place}");
-            if (Place != CoopSync.CurrentPlace())
+            if (string.IsNullOrEmpty(Place) || !TakenPlaces.Add(Place))
                 return;
+            if (Place != CoopSync.CurrentPlace())
+            {
+                Pending = Place;
+                return;
+            }
             Interaction_MonsterHeart Heart = UnityEngine.Object.FindObjectOfType<Interaction_MonsterHeart>();
             if (Heart != null && Heart.enabled && IsOut(Heart))
                 Take(Heart);
@@ -56,7 +64,11 @@ namespace COTLMP.Game
                 Pending = Place;
         }
 
-        internal static void ResetSession() => Pending = null;
+        internal static void ResetSession()
+        {
+            Pending = null;
+            TakenPlaces.Clear();
+        }
 
         private static bool IsOut(Interaction_MonsterHeart Heart) => (bool)HeartEnabled.GetValue(Heart);
 
@@ -73,6 +85,11 @@ namespace COTLMP.Game
                 Empty(Heart);
                 /* Taken as the heart came out, the leader's fall still lays its full body down right after */
                 Plugin.MonoInstance.StartCoroutine(EmptyAgain(Heart));
+                if (HeartOnInteraction?.GetValue(Heart) is Delegate onInteract)
+                {
+                    try { onInteract.DynamicInvoke(Heart.state); }
+                    catch (Exception cbEx) { Plugin.Logger?.LogWarning($"[COOP] LeaderHeart OnInteraction callback failed: {cbEx.Message}"); }
+                }
                 HeartTaken.Invoke(Heart, null);
                 ++Applied;
                 Plugin.Logger?.LogInfo("[COOP] The leader's heart is taken here too");
@@ -116,6 +133,8 @@ namespace COTLMP.Game
                 if (!__state || IsOut(__instance) || !CoopSync.InSession)
                     return;
                 string Place = CoopSync.CurrentPlace();
+                if (!string.IsNullOrEmpty(Place))
+                    TakenPlaces.Add(Place);
                 try
                 {
                     CoopSync.Send(CoopSync.Kind.HeartTaken, Writer => Writer.Write(Place ?? ""));

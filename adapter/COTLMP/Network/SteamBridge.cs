@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Steam lobbies and a relay that carries the COTLMP UDP protocol over Steam
@@ -821,19 +821,17 @@ namespace COTLMP.Network
                 }
             }
 
-            /* From the server a relayed message has the sender's ID before the co-op data */
+            /* From the server a relayed message has the sender's ID before the co-op data; drain reliable combat/control ahead of stream snapshots */
             if (IsHost)
             {
                 foreach (var Pair in Peers)
                 {
-                    while (Pair.Value.ToRemote.TryDequeue(out byte[] Out))
-                        Link.Send(Pair.Key, Out, !IsStream(Out, sizeof(uint)));
+                    DrainPrioritized(Pair.Key, Pair.Value.ToRemote, sizeof(uint));
                 }
             }
             else
             {
-                while (ToHost.TryDequeue(out byte[] Out))
-                    Link.Send(HostId, Out, !IsStream(Out, 0));
+                DrainPrioritized(HostId, ToHost, 0);
             }
         }
 
@@ -852,6 +850,48 @@ namespace COTLMP.Network
         }
 
         private const int UnreliableMaxSize = 1100;
+        private static readonly List<byte[]> DrainBatch = new();
+        private static readonly List<byte[]> HighPriorityBatch = new();
+        private static readonly List<byte[]> StreamBatch = new();
+        private static readonly List<byte[]> CoalescedStreamBatch = new();
+
+        private static int StreamCoalesceKey(byte[] Packet, int KindOffset)
+        {
+            if (Packet == null || Packet.Length <= Message.SerializedSize || BitConverter.ToInt32(Packet, 0) != Message.MagicNumber)
+                return -1;
+            MessageType Type = (MessageType)BitConverter.ToInt32(Packet, sizeof(int));
+            if (Type == MessageType.PositionUpdate)
+                return (int)MessageType.PositionUpdate;
+            if (Type == MessageType.Relay)
+            {
+                int Index = Message.SerializedSize + sizeof(int) + KindOffset;
+                if (Index < Packet.Length)
+                {
+                    byte Kind = Packet[Index];
+                    // Latest-wins coalesce single-packet pose/ping streams; keep multi-chunk snapshots intact.
+                    if (Kind == (byte)COTLMP.Game.CoopSync.Kind.PuppetPose ||
+                        Kind == (byte)COTLMP.Game.CoopSync.Kind.NetPing ||
+                        Kind == (byte)COTLMP.Game.CoopSync.Kind.NetPong)
+                        return 0x1000 | Kind;
+                }
+            }
+            return -1;
+        }
+
+        private static void DrainPrioritized(ulong Target, ConcurrentQueue<byte[]> Queue, int KindOffset)
+        {
+            DrainBatch.Clear();
+            while (Queue.TryDequeue(out byte[] Out))
+                DrainBatch.Add(Out);
+            if (DrainBatch.Count == 0)
+                return;
+            COTLMP.Game.CombatRoomPolicy.PartitionPriority(DrainBatch, pkt => IsStream(pkt, KindOffset), HighPriorityBatch, StreamBatch);
+            COTLMP.Game.CombatRoomPolicy.CoalesceLatestByKey(StreamBatch, pkt => StreamCoalesceKey(pkt, KindOffset), CoalescedStreamBatch);
+            for (int i = 0; i < HighPriorityBatch.Count; i++)
+                Link.Send(Target, HighPriorityBatch[i], true);
+            for (int i = 0; i < CoalescedStreamBatch.Count; i++)
+                Link.Send(Target, CoalescedStreamBatch[i], false);
+        }
 
         /* Counters for the test harness report: packets from the local sockets and from the link */
         internal static int FromLocal, FromLink;

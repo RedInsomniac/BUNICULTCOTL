@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Pickups count for both players, like the inventory in local co-op
@@ -10,6 +10,7 @@
 using COTLMP.Debug;
 using HarmonyLib;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using UnityEngine;
@@ -34,12 +35,14 @@ namespace COTLMP.Game
         /// How far from where the partner picked it up our copy of an item may lie
         /// </summary>
         private const float MatchRadius = 3f;
+        private const float SimultaneousWindowSeconds = 1.5f;
 
         private static readonly FieldInfo CollectedField = AccessTools.Field(typeof(PickUp), "Collected");
+        private static readonly List<CombatRoomPolicy.RecentPickupEntry> RecentLocalPickups = new();
         private static bool ApplyingRemote;
 
         /* Counters for the test harness report */
-        internal static int Sent, Received, Removed;
+        internal static int Sent, Received, Removed, DuplicatesSkipped;
 
         private static void OnPickedUp(PickUp Item)
         {
@@ -58,6 +61,23 @@ namespace COTLMP.Game
             int Type = (int)Item.type, Quantity = Item.Quantity;
             Vector3 Position = Item.transform.position;
             string Place = CoopSync.CurrentPlace() ?? "";
+            float Now = Time.realtimeSinceStartup;
+            for (int i = RecentLocalPickups.Count - 1; i >= 0; i--)
+            {
+                if (Now - RecentLocalPickups[i].Time > SimultaneousWindowSeconds)
+                    RecentLocalPickups.RemoveAt(i);
+            }
+            if (RecentLocalPickups.Count >= 64)
+                RecentLocalPickups.RemoveAt(0);
+            RecentLocalPickups.Add(new CombatRoomPolicy.RecentPickupEntry
+            {
+                Place = Place,
+                ItemType = Type,
+                Quantity = Quantity,
+                X = Position.x,
+                Y = Position.y,
+                Time = Now
+            });
             ++Sent;
 
             CoopSync.Send(CoopSync.Kind.PickedUp, Writer =>
@@ -83,15 +103,24 @@ namespace COTLMP.Game
             ApplyingRemote = true;
             try
             {
+                bool SamePlace = Place == CoopSync.CurrentPlace();
+                bool RemovedLocal = SamePlace && RemoveNearest((InventoryItem.ITEM_TYPE)Type, Position);
+
+                if (SamePlace && !RemovedLocal &&
+                    CombatRoomPolicy.TryConsumeSimultaneousLocalPickup(
+                        RecentLocalPickups, Place, Type, Quantity, Position.x, Position.y,
+                        Time.realtimeSinceStartup, SimultaneousWindowSeconds, MatchRadius))
+                {
+                    ++DuplicatesSkipped;
+                    return;
+                }
+
                 if (!CultSync.CountsPickupsIn(Place))
                 {
                     Inventory.AddItem(Type, Quantity);
                     CultSync.NotOurs(Type, Quantity);
                 }
                 ++Received;
-
-                if (Place == CoopSync.CurrentPlace())
-                    RemoveNearest((InventoryItem.ITEM_TYPE)Type, Position);
             }
             catch (Exception e)
             {
@@ -103,30 +132,36 @@ namespace COTLMP.Game
             }
         }
 
-        private static void RemoveNearest(InventoryItem.ITEM_TYPE Type, Vector3 Position)
+        private static bool RemoveNearest(InventoryItem.ITEM_TYPE Type, Vector3 Position)
         {
             PickUp Best = null;
             float BestDistance = MatchRadius * MatchRadius;
 
-            foreach (PickUp Item in PickUp.PickUps)
+            var Items = PickUp.PickUps;
+            if (Items != null)
             {
-                if (Item == null || Item.type != Type || !Item.gameObject.activeInHierarchy || (bool)CollectedField.GetValue(Item) || RoomRandom.IsChestDrop(Item))
-                    continue;
-                Vector3 Gap = Item.transform.position - Position;
-                Gap.z = 0f;
-                if (Gap.sqrMagnitude < BestDistance)
+                for (int i = 0; i < Items.Count; i++)
                 {
-                    BestDistance = Gap.sqrMagnitude;
-                    Best = Item;
+                    PickUp Item = Items[i];
+                    if (Item == null || Item.type != Type || !Item.gameObject.activeInHierarchy || (bool)CollectedField.GetValue(Item) || RoomRandom.IsChestDrop(Item))
+                        continue;
+                    Vector3 Gap = Item.transform.position - Position;
+                    Gap.z = 0f;
+                    if (Gap.sqrMagnitude < BestDistance)
+                    {
+                        BestDistance = Gap.sqrMagnitude;
+                        Best = Item;
+                    }
                 }
             }
 
             if (Best == null)
-                return;
+                return false;
 
             CollectedField.SetValue(Best, true);
             Best.gameObject.Recycle();
             ++Removed;
+            return true;
         }
 
         [HarmonyPatch]

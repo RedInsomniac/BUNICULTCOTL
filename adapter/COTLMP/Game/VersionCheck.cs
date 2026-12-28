@@ -40,8 +40,11 @@ namespace COTLMP.Game
         /* How long the joining player waits for the host's version */
         private const float WaitForHost = 6f;
 
-        /* The partner's version this session, null while unknown */
+        /* The partner's version and build identity this session, null while unknown */
         internal static string Partner;
+        internal static string PartnerBuildIdentity;
+        internal static long PartnerEpoch;
+        internal static uint PartnerPeerId;
 
         /* The test harness: what the joining player picks by itself, and where the windows' frames go */
         internal static string AutoChoice, ShotsDir;
@@ -52,29 +55,58 @@ namespace COTLMP.Game
         internal static int SuggestionsTaken => 0;
 
         private static string Ours => Updater.Version;
+        private static string OurBuildIdentity => COTLMP.Data.Version.BuildIdentity;
 
-        internal static void Reset() => Partner = null;
+        internal static bool IsPartnerCompatible() =>
+            VersionGatePolicy.AreCompatible(Ours, OurBuildIdentity, Partner, PartnerBuildIdentity);
+
+        internal static void Reset()
+        {
+            Partner = null;
+            PartnerBuildIdentity = null;
+            PartnerPeerId = 0;
+            ++PartnerEpoch;
+            HostSave.CancelDeferredSend();
+        }
 
         /// <summary>
         /// Ours, to the partner: the joining player on joining, the host in answer
         /// </summary>
         internal static void Announce()
         {
-            CoopSync.Send(CoopSync.Kind.ModVersion, Writer => Writer.Write(Ours));
+            CoopSync.Send(CoopSync.Kind.ModVersion, Writer =>
+            {
+                Writer.Write(Ours);
+                Writer.Write(OurBuildIdentity);
+            });
             PatchCheck.Announce();
         }
 
-        internal static void OnVersion(BinaryReader Reader)
+        internal static void OnVersion(uint From, BinaryReader Reader)
         {
             string Theirs = Reader.ReadString();
             /* Only a version that can name a release: anything else is an unknown one (no update to it) */
-            if (!COTLMPServer.Data.ModVersionText.IsValid(Theirs))
+            if (!COTLMPServer.Data.ModVersionText.IsValid(Theirs) || !VersionGatePolicy.IsValidVersionToken(Theirs))
             {
                 Plugin.Logger?.LogWarning($"[COOP] The partner's mod version doesn't read as one ({Theirs?.Length ?? 0} characters): taken as unknown");
                 Theirs = null;
             }
+            string TheirBuild = null;
+            if (Reader.BaseStream.Position < Reader.BaseStream.Length)
+            {
+                string Candidate = Reader.ReadString();
+                if (VersionGatePolicy.IsValidBuildIdentity(Candidate))
+                    TheirBuild = Candidate;
+                else
+                    Plugin.Logger?.LogWarning($"[BUNICULT.Version] Partner build identity invalid ({Candidate?.Length ?? 0} chars): taken as unknown");
+            }
             Partner = Theirs;
-            Plugin.Logger?.LogInfo($"[COOP] The partner's mod is {Theirs ?? "unknown"}, ours {Ours}");
+            PartnerBuildIdentity = TheirBuild;
+            PartnerPeerId = From;
+            ++PartnerEpoch;
+            if (!IsPartnerCompatible())
+                HostSave.CancelDeferredSend();
+            Plugin.Logger?.LogInfo($"[COOP] The partner's mod is {Theirs ?? "unknown"} ({TheirBuild ?? "no-build-id"}), ours {Ours} ({OurBuildIdentity})");
             if (!Plugin.GlobalsInternal.IsServerCreator)
                 return;
 
@@ -83,7 +115,7 @@ namespace COTLMP.Game
                player decides */
             Lobby.Send();
             Announce();
-            if (Theirs != Ours)
+            if (!IsPartnerCompatible())
             {
                 try
                 {
@@ -105,7 +137,12 @@ namespace COTLMP.Game
             float Until = Time.realtimeSinceStartup + WaitForHost;
             while (Partner == null && Time.realtimeSinceStartup < Until && CoopSync.InSession)
                 yield return null;
-            if (!CoopSync.InSession || Partner == Ours)
+            if (!CoopSync.InSession)
+            {
+                Done(false);
+                yield break;
+            }
+            if (IsPartnerCompatible())
             {
                 Done(true);
                 yield break;
@@ -143,7 +180,7 @@ namespace COTLMP.Game
             string Theirs = Reader.ReadString();
             if (!Plugin.GlobalsInternal.IsServerCreator)
                 return;
-            if (!COTLMPServer.Data.ModVersionText.IsValid(Theirs))
+            if (!COTLMPServer.Data.ModVersionText.IsValid(Theirs) || !VersionGatePolicy.IsValidVersionToken(Theirs))
             {
                 Plugin.Logger?.LogWarning($"[BUNICULT.Version] Ignored invalid peer update suggestion ({Theirs?.Length ?? 0} chars).");
                 return;

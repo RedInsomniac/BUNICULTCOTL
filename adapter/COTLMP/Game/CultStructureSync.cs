@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     MultiCult (independent fork of Cult of the Lamb Multiplayer Mod)
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     MC-012 bidirectional offering-shrine/collector sync, native visual refresh, and host-only manual Resync Cult
@@ -147,8 +147,9 @@ namespace COTLMP.Game
             {
                 if (Interaction_OfferingShrine.Shrines != null)
                 {
-                    foreach (Interaction_OfferingShrine Shrine in Interaction_OfferingShrine.Shrines)
+                    for (int i = 0; i < Interaction_OfferingShrine.Shrines.Count; ++i)
                     {
+                        Interaction_OfferingShrine Shrine = Interaction_OfferingShrine.Shrines[i];
                         if (Shrine != null && Shrine.Structure?.Structure_Info?.ID == StructureId)
                         {
                             Shrine.ShowItem();
@@ -159,8 +160,9 @@ namespace COTLMP.Game
 
                 if (Interaction_CollectResourceChest.Chests != null)
                 {
-                    foreach (Interaction_CollectResourceChest Chest in Interaction_CollectResourceChest.Chests)
+                    for (int i = 0; i < Interaction_CollectResourceChest.Chests.Count; ++i)
                     {
+                        Interaction_CollectResourceChest Chest = Interaction_CollectResourceChest.Chests[i];
                         if (Chest != null && Chest.Structure?.Structure_Info?.ID == StructureId)
                         {
                             Chest.UpdateChest();
@@ -171,8 +173,9 @@ namespace COTLMP.Game
 
                 if (LumberjackStation.LumberjackStations != null)
                 {
-                    foreach (LumberjackStation Station in LumberjackStation.LumberjackStations)
+                    for (int i = 0; i < LumberjackStation.LumberjackStations.Count; ++i)
                     {
+                        LumberjackStation Station = LumberjackStation.LumberjackStations[i];
                         if (Station != null && Station.Structure?.Structure_Info?.ID == StructureId)
                         {
                             Station.UpdateChest();
@@ -183,8 +186,9 @@ namespace COTLMP.Game
 
                 if (BuildingShrine.Shrines != null)
                 {
-                    foreach (BuildingShrine Shrine in BuildingShrine.Shrines)
+                    for (int i = 0; i < BuildingShrine.Shrines.Count; ++i)
                     {
+                        BuildingShrine Shrine = BuildingShrine.Shrines[i];
                         if (Shrine != null && Shrine.Structure?.Structure_Info?.ID == StructureId)
                         {
                             Shrine.UpdateBar();
@@ -195,8 +199,9 @@ namespace COTLMP.Game
 
                 if (BuildingShrinePassive.Shrines != null)
                 {
-                    foreach (BuildingShrinePassive Shrine in BuildingShrinePassive.Shrines)
+                    for (int i = 0; i < BuildingShrinePassive.Shrines.Count; ++i)
                     {
+                        BuildingShrinePassive Shrine = BuildingShrinePassive.Shrines[i];
                         if (Shrine != null && Shrine.Structure?.Structure_Info?.ID == StructureId)
                         {
                             Shrine.UpdateBar();
@@ -207,8 +212,9 @@ namespace COTLMP.Game
 
                 if (Interaction_SiloSeeder.SiloSeeders != null)
                 {
-                    foreach (Interaction_SiloSeeder Silo in Interaction_SiloSeeder.SiloSeeders)
+                    for (int i = 0; i < Interaction_SiloSeeder.SiloSeeders.Count; ++i)
                     {
+                        Interaction_SiloSeeder Silo = Interaction_SiloSeeder.SiloSeeders[i];
                         if (Silo != null && Silo.Structure?.Structure_Info?.ID == StructureId)
                         {
                             Silo.UpdateCapacityIndicators();
@@ -219,8 +225,9 @@ namespace COTLMP.Game
 
                 if (Interaction_SiloFertilizer.SiloFertilizers != null)
                 {
-                    foreach (Interaction_SiloFertilizer Silo in Interaction_SiloFertilizer.SiloFertilizers)
+                    for (int i = 0; i < Interaction_SiloFertilizer.SiloFertilizers.Count; ++i)
                     {
+                        Interaction_SiloFertilizer Silo = Interaction_SiloFertilizer.SiloFertilizers[i];
                         if (Silo != null && Silo.Structure?.Structure_Info?.ID == StructureId)
                         {
                             Silo.UpdateCapacityIndicators();

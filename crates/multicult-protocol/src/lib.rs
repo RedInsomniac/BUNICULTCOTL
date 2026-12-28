@@ -50,6 +50,33 @@ pub const MAX_STOCK_ITEMS_PER_STRUCTURE: usize = 64;
 /// Hard pre-allocation cap on structures in a bounded manual resync commit (MC-012).
 pub const MAX_RESYNC_STRUCTURES: usize = 256;
 
+/// Bounded selective-ACK replay window for additive combat intents (MC-013 Phase 2 / MC-018).
+pub const MAX_COMBAT_REPLAY_WINDOW: u16 = 64;
+
+/// Native 1.5.26.1058 Health.AttackTypes max valid ordinal (Melee = 0 .. Burn = 11).
+pub const MAX_ATTACK_TYPE_VALUE: u8 = 11;
+
+/// Native 1.5.26.1058 Health.AttackFlags.ForceKill bit (`0x0800`); forbidden on wire per MC-013.
+pub const ATTACK_FLAG_FORCE_KILL: u16 = 0x0800;
+
+/// Valid native 1.5.26.1058 Health.AttackFlags bitmask (`0x0001..=0x0800`).
+pub const ATTACK_FLAGS_VALID_MASK: u16 = 0x0FFF;
+
+/// CombatCommitV2::commit_flags bits.
+pub const COMMIT_FLAG_NATIVE_DEATH: u8 = 1 << 0;
+pub const COMMIT_FLAG_PHASE_ADVANCED: u8 = 1 << 1;
+pub const COMMIT_FLAG_LOOT_AUTHORITY: u8 = 1 << 2;
+pub const COMMIT_FLAGS_VALID_MASK: u8 =
+    COMMIT_FLAG_NATIVE_DEATH | COMMIT_FLAG_PHASE_ADVANCED | COMMIT_FLAG_LOOT_AUTHORITY;
+
+/// Negotiated feature capability bits (Hello::feature_caps / CombatCapNegotiate::combat_caps).
+pub mod feature_caps {
+    pub const LEGACY_BRIDGE_COMPAT: u32 = 1 << 0;
+    pub const ADDITIVE_COMBAT_V2: u32 = 1 << 1;
+    pub const PRIORITY_ROUTING_V2: u32 = 1 << 2;
+    pub const INSTANT_MANIFEST_RECONCILE: u32 = 1 << 3;
+}
+
 /// Single-source-of-truth queue and FFI batch hard limits (Section 13 Amendment 3).
 /// Bridge-local caps may be stricter, never larger than these ceilings.
 pub const MAX_CTRL_QUEUE_MSGS: usize = 128;
@@ -67,6 +94,7 @@ pub mod opcodes {
     pub const PING: u16 = 0x0003;
     pub const PONG: u16 = 0x0004;
     pub const GOODBYE: u16 = 0x0005;
+    pub const COMBAT_CAP_NEGOTIATE: u16 = 0x0006;
 
     pub const ROOM_ENTER_REQ: u16 = 0x0101;
     pub const ROOM_OWNER_ASSIGN: u16 = 0x0102;
@@ -78,16 +106,24 @@ pub mod opcodes {
     pub const MAP_PICK_COMMIT: u16 = 0x0108;
     pub const MAP_STATE_SYNC: u16 = 0x0109;
     pub const MAP_DIVERGENCE_RECONCILE: u16 = 0x010A;
+    // 0x010B..=0x010D reserved on mc-016-recruit-scene-sync
+    pub const REJOIN_CHARACTER_ACK: u16 = 0x010E;
 
     pub const ENTITY_MANIFEST: u16 = 0x0201;
     pub const ENTITY_SPAWN: u16 = 0x0202;
     pub const ENTITY_DESPAWN: u16 = 0x0203;
+    pub const ENTITY_MANIFEST_RECONCILE_REQ: u16 = 0x0204;
 
     pub const COMBAT_ACTION_REQ: u16 = 0x0301;
     pub const COMBAT_OUTCOME_EVT: u16 = 0x0302;
     pub const PLAYER_HIT_NOTICE: u16 = 0x0303;
     pub const PLAYER_HIT_CONFIRM: u16 = 0x0304;
     pub const ROOM_CLEARED_EVT: u16 = 0x0305;
+    pub const COMBAT_INTENT_V2: u16 = 0x0306;
+    pub const COMBAT_INTENT_ACK: u16 = 0x0307;
+    pub const COMBAT_COMMIT_V2: u16 = 0x0308;
+    pub const COOP_LIFE_EVT: u16 = 0x0309;
+    pub const ROOM_CLEAR_BARRIER: u16 = 0x030A;
 
     pub const SNAP_PLAYERS: u16 = 0x0401;
     pub const SNAP_ENEMIES: u16 = 0x0402;
@@ -109,6 +145,10 @@ pub mod opcodes {
     pub const CULT_STRUCTURE_SNAPSHOT: u16 = 0x0606;
     pub const RESYNC_REQUEST: u16 = 0x0607;
     pub const RESYNC_COMMIT: u16 = 0x0608;
+    // 0x0609..=0x060A reserved on mc-016-recruit-scene-sync
+    pub const SEASON_WEATHER_SYNC: u16 = 0x060B;
+    pub const PICKUP_CLAIM_INTENT: u16 = 0x060C;
+    pub const PICKUP_CLAIM_COMMIT: u16 = 0x060D;
 }
 
 /// Deterministic decode/encode validation errors.
@@ -150,6 +190,18 @@ impl Channel {
             _ => Err(ProtocolError::InvalidChannel),
         }
     }
+}
+
+/// Strict 4-tier routing priority (lower ordinal drains first) shared across Rust core and C# bridge.
+/// Keeps control handshakes, enemy spawn manifests, and additive combat ahead of general events and
+/// latest-wins coalesced movement snapshots without changing the 16-byte MCP2 header.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoutingLane {
+    CriticalControl = 0,
+    CombatReliable = 1,
+    GeneralReliable = 2,
+    CoalescedSnapshot = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,6 +720,314 @@ pub struct ResyncCommit {
     pub clock_minute: u32,
     pub structures: Vec<CultStructureSnapshot>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombatCapNegotiate {
+    pub connection_nonce: u64,
+    pub identity_schema_ver: u16,
+    pub combat_caps: u32,
+    pub sender_time_ms: u64,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestReconcileReason {
+    UnknownActor = 0,
+    PhaseMismatch = 1,
+    PooledReuseEvict = 2,
+    RoomEnterSync = 3,
+}
+
+impl ManifestReconcileReason {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::UnknownActor),
+            1 => Ok(Self::PhaseMismatch),
+            2 => Ok(Self::PooledReuseEvict),
+            3 => Ok(Self::RoomEnterSync),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntityManifestReconcileReq {
+    pub event_id: EventId,
+    pub room_scope: RoomScope,
+    pub connection_nonce: u64,
+    pub unknown_entity_id: u64,
+    pub reason: ManifestReconcileReason,
+    pub client_send_ms: u64,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombatIntentAckStatus {
+    Accepted = 0,
+    Duplicate = 1,
+    StaleRoomTerm = 2,
+    StalePhaseEpoch = 3,
+    UnknownActor = 4,
+    NativeRefused = 5,
+    NonceMismatch = 6,
+    OwnerFrozen = 7,
+}
+
+impl CombatIntentAckStatus {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::Accepted),
+            1 => Ok(Self::Duplicate),
+            2 => Ok(Self::StaleRoomTerm),
+            3 => Ok(Self::StalePhaseEpoch),
+            4 => Ok(Self::UnknownActor),
+            5 => Ok(Self::NativeRefused),
+            6 => Ok(Self::NonceMismatch),
+            7 => Ok(Self::OwnerFrozen),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+/// Additive idempotent hit intent (MC-013 Phase 2 / MC-018).
+/// Unique identity: (connection_nonce, room_scope.owner_epoch, actor_entity_id, phase_epoch, sender_peer_id, intent_seq).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombatIntentV2 {
+    pub connection_nonce: u64,
+    pub room_scope: RoomScope,
+    pub actor_entity_id: u64,
+    pub phase_epoch: u32,
+    pub sender_peer_id: u8,
+    pub intent_seq: u64,
+    pub attack_flags: u16,
+    pub attack_type: u8,
+    pub damage_delta: f32,
+    pub created_ms: u64,
+    pub sent_ms: u64,
+}
+
+/// Per-intent selective ACK from the room's combat owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombatIntentAck {
+    pub connection_nonce: u64,
+    pub room_scope: RoomScope,
+    pub actor_entity_id: u64,
+    pub phase_epoch: u32,
+    pub sender_peer_id: u8,
+    pub intent_seq: u64,
+    pub status: CombatIntentAckStatus,
+    pub commit_seq: u64,
+    pub selective_ack_base: u64,
+    pub selective_ack_mask: u64,
+    pub owner_recv_ms: u64,
+    pub owner_native_apply_ms: u64,
+}
+
+/// Authoritative per-actor combat commit (monotonic ctor_commit_seq, explicit death/phase/loot flags).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombatCommitV2 {
+    pub connection_nonce: u64,
+    pub room_scope: RoomScope,
+    pub actor_entity_id: u64,
+    pub actor_commit_seq: u64,
+    pub phase_epoch: u32,
+    pub applied_damage: f32,
+    pub authoritative_hp: f32,
+    pub authoritative_max_hp: f32,
+    pub commit_flags: u8,
+    pub ref_sender_peer_id: u8,
+    pub ref_intent_seq: u64,
+    pub commit_time_ms: u64,
+}
+/// Native 1.5.26.1058 `SeasonsManager.Season` values.
+#[repr(i8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WoolhavenSeason {
+    Default = -1,
+    Spring = 0,
+    Winter = 1,
+}
+
+impl WoolhavenSeason {
+    pub fn from_i8(v: i8) -> Result<Self, ProtocolError> {
+        match v {
+            -1 => Ok(Self::Default),
+            0 => Ok(Self::Spring),
+            1 => Ok(Self::Winter),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+/// Native 1.5.26.1058 `SeasonsManager.WeatherEvent` values.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WoolhavenWeatherEvent {
+    None = 0,
+    Blizzard = 1,
+    Heatwave = 2,
+    Typhoon = 3,
+}
+
+impl WoolhavenWeatherEvent {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Blizzard),
+            2 => Ok(Self::Heatwave),
+            3 => Ok(Self::Typhoon),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+/// Run-scoped co-op life and revive transaction states (`CoopLife.cs` audit fix).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoopLifeKind {
+    Alive = 0,
+    Down = 1,
+    Dead = 2,
+    ReviveIntent = 3,
+    ReviveCommit = 4,
+    ReviveRejected = 5,
+}
+
+impl CoopLifeKind {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::Alive),
+            1 => Ok(Self::Down),
+            2 => Ok(Self::Dead),
+            3 => Ok(Self::ReviveIntent),
+            4 => Ok(Self::ReviveCommit),
+            5 => Ok(Self::ReviveRejected),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+
+    pub fn requires_revive_tx(self) -> bool {
+        matches!(self, Self::ReviveIntent | Self::ReviveCommit | Self::ReviveRejected)
+    }
+}
+
+/// Authoritative pickup/drop source classes (`SharedPickups`, `SharedTarot`, `TarotCustomTarget`, `RelicCustomTarget`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickupSourceKind {
+    FloorDrop = 0,
+    TarotStand = 1,
+    TarotCustomTarget = 2,
+    RelicCustomTarget = 3,
+    ChestDrop = 4,
+}
+
+impl PickupSourceKind {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::FloorDrop),
+            1 => Ok(Self::TarotStand),
+            2 => Ok(Self::TarotCustomTarget),
+            3 => Ok(Self::RelicCustomTarget),
+            4 => Ok(Self::ChestDrop),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+/// Host resolution status for `PickupClaimCommit`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickupClaimStatus {
+    Granted = 0,
+    DuplicateRejected = 1,
+    AlreadyClaimed = 2,
+    StaleRoomRejected = 3,
+}
+
+impl PickupClaimStatus {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::Granted),
+            1 => Ok(Self::DuplicateRejected),
+            2 => Ok(Self::AlreadyClaimed),
+            3 => Ok(Self::StaleRoomRejected),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+/// Incarnation-gated handshake ACK sent by host after `OnYou` so guest `Rejoin.TellCharacter`
+/// never overwrites saved character fields with zeroes during slow loads (`0x010E`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejoinCharacterAck {
+    pub session_id: u64,
+    pub guest_peer_id: u8,
+    pub rejoin_incarnation: u32,
+    pub has_existing_character: bool,
+    pub character_rev: u64,
+}
+
+/// Run-scoped, incarnation-gated co-op knockout/death/revive transaction (`0x0309`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoopLifeEvt {
+    pub run_id: i32,
+    pub actor_peer_id: u8,
+    pub rejoin_incarnation: u32,
+    pub life_kind: CoopLifeKind,
+    pub revive_tx_id: u64,
+    pub reviver_peer_id: u8,
+    pub hearts_paid: u8,
+}
+
+/// Wave-aware room completion barrier (`0x030A`).
+/// Wire invariant: `doors_unlocked == true` is rejected unless `remaining_actors == 0 && wave_index == wave_total`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomClearBarrier {
+    pub room_scope: RoomScope,
+    pub authority_epoch: u32,
+    pub wave_index: u16,
+    pub wave_total: u16,
+    pub remaining_actors: u16,
+    pub doors_unlocked: bool,
+}
+
+/// Host-authoritative Woolhaven `SeasonsManager` season & weather event sync (`0x060B`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeasonWeatherSync {
+    pub session_id: u64,
+    pub cult_epoch: u32,
+    pub season: WoolhavenSeason,
+    pub weather_event: WoolhavenWeatherEvent,
+    pub season_timestamp: f32,
+    pub weather_end_timestamp: f32,
+    pub winter_severity: i32,
+}
+
+/// Guest/host pickup or Tarot/Relic claim intent (`0x060C`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickupClaimIntent {
+    pub room_scope: RoomScope,
+    pub claimant_peer_id: u8,
+    pub claim_tx_id: u64,
+    pub source_kind: PickupSourceKind,
+    pub item_type: i32,
+    pub quantity: u16,
+    pub pos_x: f32,
+    pub pos_y: f32,
+}
+
+/// Host-authoritative single-winner pickup/Tarot/Relic claim resolution (`0x060D`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickupClaimCommit {
+    pub room_scope: RoomScope,
+    pub claim_tx_id: u64,
+    pub winner_peer_id: u8,
+    pub source_kind: PickupSourceKind,
+    pub item_type: i32,
+    pub quantity: u16,
+    pub status: PickupClaimStatus,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Hello(Hello),
@@ -711,6 +1071,17 @@ pub enum Message {
     CultStructureSnapshot(CultStructureSnapshot),
     ResyncRequest(ResyncRequest),
     ResyncCommit(ResyncCommit),
+    CombatCapNegotiate(CombatCapNegotiate),
+    EntityManifestReconcileReq(EntityManifestReconcileReq),
+    CombatIntentV2(CombatIntentV2),
+    CombatIntentAck(CombatIntentAck),
+    CombatCommitV2(CombatCommitV2),
+    RejoinCharacterAck(RejoinCharacterAck),
+    CoopLifeEvt(CoopLifeEvt),
+    RoomClearBarrier(RoomClearBarrier),
+    SeasonWeatherSync(SeasonWeatherSync),
+    PickupClaimIntent(PickupClaimIntent),
+    PickupClaimCommit(PickupClaimCommit),
 }
 
 impl Message {
@@ -737,7 +1108,11 @@ impl Message {
             | Self::MapStateSync(_)
             | Self::MapDivergenceReconcile(_)
             | Self::ResyncRequest(_)
-            | Self::ResyncCommit(_) => Channel::CriticalControl,
+            | Self::ResyncCommit(_)
+            | Self::CombatCapNegotiate(_)
+            | Self::EntityManifestReconcileReq(_)
+            | Self::RejoinCharacterAck(_)
+            | Self::CoopLifeEvt(_) => Channel::CriticalControl,
             Self::SnapPlayers(_) | Self::SnapEnemies(_) | Self::SnapHazards(_) => {
                 Channel::SnapshotStream
             }
@@ -789,6 +1164,40 @@ impl Message {
             Self::CultStructureSnapshot(_) => CULT_STRUCTURE_SNAPSHOT,
             Self::ResyncRequest(_) => RESYNC_REQUEST,
             Self::ResyncCommit(_) => RESYNC_COMMIT,
+            Self::CombatCapNegotiate(_) => COMBAT_CAP_NEGOTIATE,
+            Self::EntityManifestReconcileReq(_) => ENTITY_MANIFEST_RECONCILE_REQ,
+            Self::CombatIntentV2(_) => COMBAT_INTENT_V2,
+            Self::CombatIntentAck(_) => COMBAT_INTENT_ACK,
+            Self::CombatCommitV2(_) => COMBAT_COMMIT_V2,
+            Self::RejoinCharacterAck(_) => REJOIN_CHARACTER_ACK,
+            Self::CoopLifeEvt(_) => COOP_LIFE_EVT,
+            Self::RoomClearBarrier(_) => ROOM_CLEAR_BARRIER,
+            Self::SeasonWeatherSync(_) => SEASON_WEATHER_SYNC,
+            Self::PickupClaimIntent(_) => PICKUP_CLAIM_INTENT,
+            Self::PickupClaimCommit(_) => PICKUP_CLAIM_COMMIT,
+        }
+    }
+
+    /// Strict routing lane priority for draining queues ahead of replaceable movement snapshots.
+    pub fn routing_lane(&self) -> RoutingLane {
+        match self.channel() {
+            Channel::CriticalControl => RoutingLane::CriticalControl,
+            Channel::SnapshotStream => RoutingLane::CoalescedSnapshot,
+            Channel::ReliableEvent => match self {
+                Self::EntityManifest(_)
+                | Self::EntitySpawn(_)
+                | Self::EntityDespawn(_)
+                | Self::CombatActionReq(_)
+                | Self::CombatOutcomeEvt(_)
+                | Self::CombatIntentV2(_)
+                | Self::CombatIntentAck(_)
+                | Self::CombatCommitV2(_)
+                | Self::PlayerHitNotice(_)
+                | Self::PlayerHitConfirm(_)
+                | Self::RoomClearedEvt(_)
+                | Self::RoomClearBarrier(_) => RoutingLane::CombatReliable,
+                _ => RoutingLane::GeneralReliable,
+            },
         }
     }
 }
@@ -821,6 +1230,10 @@ impl<'a> Reader<'a> {
 
     fn read_u8(&mut self) -> Result<u8, ProtocolError> {
         Ok(self.take(1)?[0])
+    }
+
+    fn read_i8(&mut self) -> Result<i8, ProtocolError> {
+        Ok(self.take(1)?[0] as i8)
     }
 
     fn read_bool(&mut self) -> Result<bool, ProtocolError> {
@@ -1507,6 +1920,248 @@ pub fn encode_frame(
                 push_cult_structure_snapshot(out, s)?;
             }
         }
+        Message::CombatCapNegotiate(m) => {
+            if m.connection_nonce == 0 || m.identity_schema_ver == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            out.extend_from_slice(&m.connection_nonce.to_le_bytes());
+            out.extend_from_slice(&m.identity_schema_ver.to_le_bytes());
+            out.extend_from_slice(&m.combat_caps.to_le_bytes());
+            out.extend_from_slice(&m.sender_time_ms.to_le_bytes());
+        }
+        Message::EntityManifestReconcileReq(m) => {
+            if m.connection_nonce == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if let Err(e) = push_event_id(out, &m.event_id) {
+                out.truncate(start);
+                return Err(e);
+            }
+            push_room_scope(out, &m.room_scope);
+            out.extend_from_slice(&m.connection_nonce.to_le_bytes());
+            out.extend_from_slice(&m.unknown_entity_id.to_le_bytes());
+            out.push(m.reason as u8);
+            out.extend_from_slice(&m.client_send_ms.to_le_bytes());
+        }
+        Message::CombatIntentV2(m) => {
+            if m.connection_nonce == 0 || m.intent_seq == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if m.actor_entity_id == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidEntityId);
+            }
+            if m.sender_peer_id == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            if (m.attack_flags & ATTACK_FLAG_FORCE_KILL) != 0
+                || (m.attack_flags & !ATTACK_FLAGS_VALID_MASK) != 0
+            {
+                out.truncate(start);
+                return Err(ProtocolError::UnsupportedFlags);
+            }
+            if m.attack_type > MAX_ATTACK_TYPE_VALUE {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidEnumValue);
+            }
+            if !m.damage_delta.is_finite()
+                || m.damage_delta <= 0.0
+                || m.damage_delta > MAX_DAMAGE_PER_EVENT
+            {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidFloat);
+            }
+            out.extend_from_slice(&m.connection_nonce.to_le_bytes());
+            push_room_scope(out, &m.room_scope);
+            out.extend_from_slice(&m.actor_entity_id.to_le_bytes());
+            out.extend_from_slice(&m.phase_epoch.to_le_bytes());
+            out.push(m.sender_peer_id);
+            out.extend_from_slice(&m.intent_seq.to_le_bytes());
+            out.extend_from_slice(&m.attack_flags.to_le_bytes());
+            out.push(m.attack_type);
+            out.extend_from_slice(&m.damage_delta.to_le_bytes());
+            out.extend_from_slice(&m.created_ms.to_le_bytes());
+            out.extend_from_slice(&m.sent_ms.to_le_bytes());
+        }
+        Message::CombatIntentAck(m) => {
+            if m.connection_nonce == 0 || m.intent_seq == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if m.actor_entity_id == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidEntityId);
+            }
+            if m.sender_peer_id == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            match m.status {
+                CombatIntentAckStatus::Accepted if m.commit_seq == 0 => {
+                    out.truncate(start);
+                    return Err(ProtocolError::BoundsExceeded);
+                }
+                CombatIntentAckStatus::Accepted | CombatIntentAckStatus::Duplicate => {}
+                _ if m.commit_seq != 0 => {
+                    out.truncate(start);
+                    return Err(ProtocolError::BoundsExceeded);
+                }
+                _ => {}
+            }
+            out.extend_from_slice(&m.connection_nonce.to_le_bytes());
+            push_room_scope(out, &m.room_scope);
+            out.extend_from_slice(&m.actor_entity_id.to_le_bytes());
+            out.extend_from_slice(&m.phase_epoch.to_le_bytes());
+            out.push(m.sender_peer_id);
+            out.extend_from_slice(&m.intent_seq.to_le_bytes());
+            out.push(m.status as u8);
+            out.extend_from_slice(&m.commit_seq.to_le_bytes());
+            out.extend_from_slice(&m.selective_ack_base.to_le_bytes());
+            out.extend_from_slice(&m.selective_ack_mask.to_le_bytes());
+            out.extend_from_slice(&m.owner_recv_ms.to_le_bytes());
+            out.extend_from_slice(&m.owner_native_apply_ms.to_le_bytes());
+        }
+        Message::CombatCommitV2(m) => {
+            if m.connection_nonce == 0 || m.actor_commit_seq == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if m.actor_entity_id == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidEntityId);
+            }
+            if !m.applied_damage.is_finite()
+                || m.applied_damage < 0.0
+                || m.applied_damage > MAX_DAMAGE_PER_EVENT
+                || !m.authoritative_max_hp.is_finite()
+                || m.authoritative_max_hp <= 0.0
+                || !m.authoritative_hp.is_finite()
+                || m.authoritative_hp < 0.0
+                || m.authoritative_hp > m.authoritative_max_hp
+            {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidFloat);
+            }
+            if (m.commit_flags & !COMMIT_FLAGS_VALID_MASK) != 0 {
+                out.truncate(start);
+                return Err(ProtocolError::UnsupportedFlags);
+            }
+            out.extend_from_slice(&m.connection_nonce.to_le_bytes());
+            push_room_scope(out, &m.room_scope);
+            out.extend_from_slice(&m.actor_entity_id.to_le_bytes());
+            out.extend_from_slice(&m.actor_commit_seq.to_le_bytes());
+            out.extend_from_slice(&m.phase_epoch.to_le_bytes());
+            out.extend_from_slice(&m.applied_damage.to_le_bytes());
+            out.extend_from_slice(&m.authoritative_hp.to_le_bytes());
+            out.extend_from_slice(&m.authoritative_max_hp.to_le_bytes());
+            out.push(m.commit_flags);
+            out.push(m.ref_sender_peer_id);
+            out.extend_from_slice(&m.ref_intent_seq.to_le_bytes());
+            out.extend_from_slice(&m.commit_time_ms.to_le_bytes());
+        }
+        Message::RejoinCharacterAck(m) => {
+            if m.session_id == 0 || m.guest_peer_id == 0 || m.rejoin_incarnation == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            out.extend_from_slice(&m.session_id.to_le_bytes());
+            out.push(m.guest_peer_id);
+            out.extend_from_slice(&m.rejoin_incarnation.to_le_bytes());
+            out.push(u8::from(m.has_existing_character));
+            out.extend_from_slice(&m.character_rev.to_le_bytes());
+        }
+        Message::CoopLifeEvt(m) => {
+            if m.actor_peer_id == 0 || m.rejoin_incarnation == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if m.life_kind.requires_revive_tx() && (m.revive_tx_id == 0 || m.reviver_peer_id == 0) {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            out.extend_from_slice(&m.run_id.to_le_bytes());
+            out.push(m.actor_peer_id);
+            out.extend_from_slice(&m.rejoin_incarnation.to_le_bytes());
+            out.push(m.life_kind as u8);
+            out.extend_from_slice(&m.revive_tx_id.to_le_bytes());
+            out.push(m.reviver_peer_id);
+            out.push(m.hearts_paid);
+        }
+        Message::RoomClearBarrier(m) => {
+            if m.authority_epoch == 0
+                || m.wave_total == 0
+                || m.wave_index > m.wave_total
+                || (m.doors_unlocked && (m.remaining_actors > 0 || m.wave_index < m.wave_total))
+            {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            push_room_scope(out, &m.room_scope);
+            out.extend_from_slice(&m.authority_epoch.to_le_bytes());
+            out.extend_from_slice(&m.wave_index.to_le_bytes());
+            out.extend_from_slice(&m.wave_total.to_le_bytes());
+            out.extend_from_slice(&m.remaining_actors.to_le_bytes());
+            out.push(u8::from(m.doors_unlocked));
+        }
+        Message::SeasonWeatherSync(m) => {
+            if m.session_id == 0 || m.cult_epoch == 0 || m.winter_severity < 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if !m.season_timestamp.is_finite()
+                || m.season_timestamp < 0.0
+                || !m.weather_end_timestamp.is_finite()
+                || m.weather_end_timestamp < 0.0
+            {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidFloat);
+            }
+            out.extend_from_slice(&m.session_id.to_le_bytes());
+            out.extend_from_slice(&m.cult_epoch.to_le_bytes());
+            out.push(m.season as i8 as u8);
+            out.push(m.weather_event as u8);
+            out.extend_from_slice(&m.season_timestamp.to_le_bytes());
+            out.extend_from_slice(&m.weather_end_timestamp.to_le_bytes());
+            out.extend_from_slice(&m.winter_severity.to_le_bytes());
+        }
+        Message::PickupClaimIntent(m) => {
+            if m.claimant_peer_id == 0 || m.claim_tx_id == 0 || m.quantity == 0 {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if !m.pos_x.is_finite() || !m.pos_y.is_finite() {
+                out.truncate(start);
+                return Err(ProtocolError::InvalidFloat);
+            }
+            push_room_scope(out, &m.room_scope);
+            out.push(m.claimant_peer_id);
+            out.extend_from_slice(&m.claim_tx_id.to_le_bytes());
+            out.push(m.source_kind as u8);
+            out.extend_from_slice(&m.item_type.to_le_bytes());
+            out.extend_from_slice(&m.quantity.to_le_bytes());
+            out.extend_from_slice(&m.pos_x.to_le_bytes());
+            out.extend_from_slice(&m.pos_y.to_le_bytes());
+        }
+        Message::PickupClaimCommit(m) => {
+            if m.claim_tx_id == 0
+                || m.quantity == 0
+                || (m.status == PickupClaimStatus::Granted && m.winner_peer_id == 0)
+            {
+                out.truncate(start);
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            push_room_scope(out, &m.room_scope);
+            out.extend_from_slice(&m.claim_tx_id.to_le_bytes());
+            out.push(m.winner_peer_id);
+            out.push(m.source_kind as u8);
+            out.extend_from_slice(&m.item_type.to_le_bytes());
+            out.extend_from_slice(&m.quantity.to_le_bytes());
+            out.push(m.status as u8);
+        }
     }
 
     let total_len = out.len() - start;
@@ -1975,6 +2630,311 @@ pub fn decode_frame(frame: &[u8]) -> Result<(FrameHeader, Message), ProtocolErro
                 clock_day,
                 clock_minute,
                 structures,
+            })
+        }
+        COMBAT_CAP_NEGOTIATE => {
+            let connection_nonce = r.read_u64()?;
+            let identity_schema_ver = r.read_u16()?;
+            if connection_nonce == 0 || identity_schema_ver == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            Message::CombatCapNegotiate(CombatCapNegotiate {
+                connection_nonce,
+                identity_schema_ver,
+                combat_caps: r.read_u32()?,
+                sender_time_ms: r.read_u64()?,
+            })
+        }
+        ENTITY_MANIFEST_RECONCILE_REQ => {
+            let event_id = r.read_event_id()?;
+            let room_scope = r.read_room_scope()?;
+            let connection_nonce = r.read_u64()?;
+            if connection_nonce == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            let unknown_entity_id = r.read_u64()?;
+            let reason = ManifestReconcileReason::from_u8(r.read_u8()?)?;
+            let client_send_ms = r.read_u64()?;
+            Message::EntityManifestReconcileReq(EntityManifestReconcileReq {
+                event_id,
+                room_scope,
+                connection_nonce,
+                unknown_entity_id,
+                reason,
+                client_send_ms,
+            })
+        }
+        COMBAT_INTENT_V2 => {
+            let connection_nonce = r.read_u64()?;
+            let room_scope = r.read_room_scope()?;
+            let actor_entity_id = r.read_u64()?;
+            let phase_epoch = r.read_u32()?;
+            let sender_peer_id = r.read_u8()?;
+            let intent_seq = r.read_u64()?;
+            let attack_flags = r.read_u16()?;
+            let attack_type = r.read_u8()?;
+            let damage_delta = r.read_finite_f32()?;
+            let created_ms = r.read_u64()?;
+            let sent_ms = r.read_u64()?;
+            if connection_nonce == 0 || intent_seq == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if actor_entity_id == 0 {
+                return Err(ProtocolError::InvalidEntityId);
+            }
+            if sender_peer_id == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            if (attack_flags & ATTACK_FLAG_FORCE_KILL) != 0
+                || (attack_flags & !ATTACK_FLAGS_VALID_MASK) != 0
+            {
+                return Err(ProtocolError::UnsupportedFlags);
+            }
+            if attack_type > MAX_ATTACK_TYPE_VALUE {
+                return Err(ProtocolError::InvalidEnumValue);
+            }
+            if damage_delta <= 0.0 || damage_delta > MAX_DAMAGE_PER_EVENT {
+                return Err(ProtocolError::InvalidFloat);
+            }
+            Message::CombatIntentV2(CombatIntentV2 {
+                connection_nonce,
+                room_scope,
+                actor_entity_id,
+                phase_epoch,
+                sender_peer_id,
+                intent_seq,
+                attack_flags,
+                attack_type,
+                damage_delta,
+                created_ms,
+                sent_ms,
+            })
+        }
+        COMBAT_INTENT_ACK => {
+            let connection_nonce = r.read_u64()?;
+            let room_scope = r.read_room_scope()?;
+            let actor_entity_id = r.read_u64()?;
+            let phase_epoch = r.read_u32()?;
+            let sender_peer_id = r.read_u8()?;
+            let intent_seq = r.read_u64()?;
+            let status = CombatIntentAckStatus::from_u8(r.read_u8()?)?;
+            let commit_seq = r.read_u64()?;
+            let selective_ack_base = r.read_u64()?;
+            let selective_ack_mask = r.read_u64()?;
+            let owner_recv_ms = r.read_u64()?;
+            let owner_native_apply_ms = r.read_u64()?;
+            if connection_nonce == 0 || intent_seq == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if actor_entity_id == 0 {
+                return Err(ProtocolError::InvalidEntityId);
+            }
+            if sender_peer_id == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            match status {
+                CombatIntentAckStatus::Accepted if commit_seq == 0 => {
+                    return Err(ProtocolError::BoundsExceeded);
+                }
+                CombatIntentAckStatus::Accepted | CombatIntentAckStatus::Duplicate => {}
+                _ if commit_seq != 0 => {
+                    return Err(ProtocolError::BoundsExceeded);
+                }
+                _ => {}
+            }
+            Message::CombatIntentAck(CombatIntentAck {
+                connection_nonce,
+                room_scope,
+                actor_entity_id,
+                phase_epoch,
+                sender_peer_id,
+                intent_seq,
+                status,
+                commit_seq,
+                selective_ack_base,
+                selective_ack_mask,
+                owner_recv_ms,
+                owner_native_apply_ms,
+            })
+        }
+        COMBAT_COMMIT_V2 => {
+            let connection_nonce = r.read_u64()?;
+            let room_scope = r.read_room_scope()?;
+            let actor_entity_id = r.read_u64()?;
+            let actor_commit_seq = r.read_u64()?;
+            let phase_epoch = r.read_u32()?;
+            let applied_damage = r.read_finite_f32()?;
+            let authoritative_hp = r.read_finite_f32()?;
+            let authoritative_max_hp = r.read_finite_f32()?;
+            let commit_flags = r.read_u8()?;
+            let ref_sender_peer_id = r.read_u8()?;
+            let ref_intent_seq = r.read_u64()?;
+            let commit_time_ms = r.read_u64()?;
+            if connection_nonce == 0 || actor_commit_seq == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if actor_entity_id == 0 {
+                return Err(ProtocolError::InvalidEntityId);
+            }
+            if applied_damage < 0.0
+                || applied_damage > MAX_DAMAGE_PER_EVENT
+                || authoritative_max_hp <= 0.0
+                || authoritative_hp < 0.0
+                || authoritative_hp > authoritative_max_hp
+            {
+                return Err(ProtocolError::InvalidFloat);
+            }
+            if (commit_flags & !COMMIT_FLAGS_VALID_MASK) != 0 {
+                return Err(ProtocolError::UnsupportedFlags);
+            }
+            Message::CombatCommitV2(CombatCommitV2 {
+                connection_nonce,
+                room_scope,
+                actor_entity_id,
+                actor_commit_seq,
+                phase_epoch,
+                applied_damage,
+                authoritative_hp,
+                authoritative_max_hp,
+                commit_flags,
+                ref_sender_peer_id,
+                ref_intent_seq,
+                commit_time_ms,
+            })
+        }
+        REJOIN_CHARACTER_ACK => {
+            let session_id = r.read_u64()?;
+            let guest_peer_id = r.read_u8()?;
+            let rejoin_incarnation = r.read_u32()?;
+            let has_existing_character = r.read_bool()?;
+            let character_rev = r.read_u64()?;
+            if session_id == 0 || guest_peer_id == 0 || rejoin_incarnation == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            Message::RejoinCharacterAck(RejoinCharacterAck {
+                session_id,
+                guest_peer_id,
+                rejoin_incarnation,
+                has_existing_character,
+                character_rev,
+            })
+        }
+        COOP_LIFE_EVT => {
+            let run_id = r.read_i32()?;
+            let actor_peer_id = r.read_u8()?;
+            let rejoin_incarnation = r.read_u32()?;
+            let life_kind = CoopLifeKind::from_u8(r.read_u8()?)?;
+            let revive_tx_id = r.read_u64()?;
+            let reviver_peer_id = r.read_u8()?;
+            let hearts_paid = r.read_u8()?;
+            if actor_peer_id == 0 || rejoin_incarnation == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if life_kind.requires_revive_tx() && (revive_tx_id == 0 || reviver_peer_id == 0) {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            Message::CoopLifeEvt(CoopLifeEvt {
+                run_id,
+                actor_peer_id,
+                rejoin_incarnation,
+                life_kind,
+                revive_tx_id,
+                reviver_peer_id,
+                hearts_paid,
+            })
+        }
+        ROOM_CLEAR_BARRIER => {
+            let room_scope = r.read_room_scope()?;
+            let authority_epoch = r.read_u32()?;
+            let wave_index = r.read_u16()?;
+            let wave_total = r.read_u16()?;
+            let remaining_actors = r.read_u16()?;
+            let doors_unlocked = r.read_bool()?;
+            if authority_epoch == 0
+                || wave_total == 0
+                || wave_index > wave_total
+                || (doors_unlocked && (remaining_actors > 0 || wave_index < wave_total))
+            {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            Message::RoomClearBarrier(RoomClearBarrier {
+                room_scope,
+                authority_epoch,
+                wave_index,
+                wave_total,
+                remaining_actors,
+                doors_unlocked,
+            })
+        }
+        SEASON_WEATHER_SYNC => {
+            let session_id = r.read_u64()?;
+            let cult_epoch = r.read_u32()?;
+            let season = WoolhavenSeason::from_i8(r.read_i8()?)?;
+            let weather_event = WoolhavenWeatherEvent::from_u8(r.read_u8()?)?;
+            let season_timestamp = r.read_finite_f32()?;
+            let weather_end_timestamp = r.read_finite_f32()?;
+            let winter_severity = r.read_i32()?;
+            if session_id == 0 || cult_epoch == 0 || winter_severity < 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if season_timestamp < 0.0 || weather_end_timestamp < 0.0 {
+                return Err(ProtocolError::InvalidFloat);
+            }
+            Message::SeasonWeatherSync(SeasonWeatherSync {
+                session_id,
+                cult_epoch,
+                season,
+                weather_event,
+                season_timestamp,
+                weather_end_timestamp,
+                winter_severity,
+            })
+        }
+        PICKUP_CLAIM_INTENT => {
+            let room_scope = r.read_room_scope()?;
+            let claimant_peer_id = r.read_u8()?;
+            let claim_tx_id = r.read_u64()?;
+            let source_kind = PickupSourceKind::from_u8(r.read_u8()?)?;
+            let item_type = r.read_i32()?;
+            let quantity = r.read_u16()?;
+            let pos_x = r.read_finite_f32()?;
+            let pos_y = r.read_finite_f32()?;
+            if claimant_peer_id == 0 || claim_tx_id == 0 || quantity == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            Message::PickupClaimIntent(PickupClaimIntent {
+                room_scope,
+                claimant_peer_id,
+                claim_tx_id,
+                source_kind,
+                item_type,
+                quantity,
+                pos_x,
+                pos_y,
+            })
+        }
+        PICKUP_CLAIM_COMMIT => {
+            let room_scope = r.read_room_scope()?;
+            let claim_tx_id = r.read_u64()?;
+            let winner_peer_id = r.read_u8()?;
+            let source_kind = PickupSourceKind::from_u8(r.read_u8()?)?;
+            let item_type = r.read_i32()?;
+            let quantity = r.read_u16()?;
+            let status = PickupClaimStatus::from_u8(r.read_u8()?)?;
+            if claim_tx_id == 0
+                || quantity == 0
+                || (status == PickupClaimStatus::Granted && winner_peer_id == 0)
+            {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            Message::PickupClaimCommit(PickupClaimCommit {
+                room_scope,
+                claim_tx_id,
+                winner_peer_id,
+                source_kind,
+                item_type,
+                quantity,
+                status,
             })
         }
         _ => return Err(ProtocolError::UnknownOpcode),
@@ -2553,5 +3513,425 @@ mod tests {
         encode_frame(&rec, 1, &mut buf).unwrap();
         buf[HEADER_SIZE] = 99;
         assert_eq!(decode_frame(&buf), Err(ProtocolError::InvalidEnumValue));
+    }
+
+    #[test]
+    fn mc018_additive_combat_and_priority_routing_roundtrip_and_negatives() {
+        let scope = RoomScope {
+            session_id: 0x0102_0304_0506_0708,
+            run_id: 7,
+            floor_index: 2,
+            room_x: 1,
+            room_y: -1,
+            room_gen: 3,
+            owner_epoch: 5,
+        };
+        let cap = Message::CombatCapNegotiate(CombatCapNegotiate {
+            connection_nonce: 0xDEAD_BEEF_CAFE_0001,
+            identity_schema_ver: 1,
+            combat_caps: feature_caps::LEGACY_BRIDGE_COMPAT
+                | feature_caps::ADDITIVE_COMBAT_V2
+                | feature_caps::PRIORITY_ROUTING_V2
+                | feature_caps::INSTANT_MANIFEST_RECONCILE,
+            sender_time_ms: 10_000,
+        });
+        let reconcile = Message::EntityManifestReconcileReq(EntityManifestReconcileReq {
+            event_id: EventId {
+                peer_id: 2,
+                incarnation: 1,
+                event_seq: 42,
+            },
+            room_scope: scope,
+            connection_nonce: 0xDEAD_BEEF_CAFE_0001,
+            unknown_entity_id: 9001,
+            reason: ManifestReconcileReason::PooledReuseEvict,
+            client_send_ms: 10_012,
+        });
+        let intent = Message::CombatIntentV2(CombatIntentV2 {
+            connection_nonce: 0xDEAD_BEEF_CAFE_0001,
+            room_scope: scope,
+            actor_entity_id: 9001,
+            phase_epoch: 2,
+            sender_peer_id: 2,
+            intent_seq: 11,
+            attack_flags: 0x0001, // Crit
+            attack_type: 0,       // Melee
+            damage_delta: 10.0,
+            created_ms: 10_020,
+            sent_ms: 10_021,
+        });
+        let ack = Message::CombatIntentAck(CombatIntentAck {
+            connection_nonce: 0xDEAD_BEEF_CAFE_0001,
+            room_scope: scope,
+            actor_entity_id: 9001,
+            phase_epoch: 2,
+            sender_peer_id: 2,
+            intent_seq: 11,
+            status: CombatIntentAckStatus::Accepted,
+            commit_seq: 4,
+            selective_ack_base: 10,
+            selective_ack_mask: 0b0000_0011,
+            owner_recv_ms: 10_030,
+            owner_native_apply_ms: 10_031,
+        });
+        let commit = Message::CombatCommitV2(CombatCommitV2 {
+            connection_nonce: 0xDEAD_BEEF_CAFE_0001,
+            room_scope: scope,
+            actor_entity_id: 9001,
+            actor_commit_seq: 4,
+            phase_epoch: 2,
+            applied_damage: 10.0,
+            authoritative_hp: 80.0,
+            authoritative_max_hp: 100.0,
+            commit_flags: COMMIT_FLAG_LOOT_AUTHORITY,
+            ref_sender_peer_id: 2,
+            ref_intent_seq: 11,
+            commit_time_ms: 10_032,
+        });
+
+        // Strict routing lane ordering: Control < CombatReliable < GeneralReliable < CoalescedSnapshot.
+        assert_eq!(cap.routing_lane(), RoutingLane::CriticalControl);
+        assert_eq!(reconcile.routing_lane(), RoutingLane::CriticalControl);
+        assert_eq!(intent.routing_lane(), RoutingLane::CombatReliable);
+        assert_eq!(ack.routing_lane(), RoutingLane::CombatReliable);
+        assert_eq!(commit.routing_lane(), RoutingLane::CombatReliable);
+        assert!(cap.routing_lane() < intent.routing_lane());
+        assert!(
+            intent.routing_lane()
+                < Message::CultClockSync(CultClockSync {
+                    session_id: 1,
+                    day_number: 1,
+                    day_time_ms: 0,
+                    phase: 0, season_id: 0,
+                    pause_reason: 0,
+                    sermon_reset_day: 1,
+                })
+                .routing_lane()
+        );
+        assert!(
+            Message::CultClockSync(CultClockSync {
+                session_id: 1,
+                day_number: 1,
+                day_time_ms: 0,
+                phase: 0, season_id: 0,
+                pause_reason: 0,
+                sermon_reset_day: 1,
+            })
+            .routing_lane()
+                < Message::SnapEnemies(SnapEnemies {
+                    room_scope: scope,
+                    snap_seq: 1,
+                    entries: vec![],
+                })
+                .routing_lane()
+        );
+
+        let mut buf = Vec::new();
+        for msg in [&cap, &reconcile, &intent, &ack, &commit] {
+            buf.clear();
+            encode_frame(msg, 3, &mut buf).unwrap();
+            let (hdr, decoded) = decode_frame(&buf).unwrap();
+            assert_eq!(hdr.channel, msg.channel());
+            assert_eq!(hdr.msg_type, msg.opcode());
+            assert_eq!(hdr.incarnation, 3);
+            assert_eq!(&decoded, msg);
+        }
+
+        // ForceKill bit (0x0800) forbidden on wire per MC-013.
+        let mut fk = match intent {
+            Message::CombatIntentV2(v) => v,
+            _ => unreachable!(),
+        };
+        fk.attack_flags = ATTACK_FLAG_FORCE_KILL;
+        let sentinel = vec![0xEE, 0xFF];
+        buf = sentinel.clone();
+        assert_eq!(
+            encode_frame(&Message::CombatIntentV2(fk), 1, &mut buf),
+            Err(ProtocolError::UnsupportedFlags)
+        );
+        assert_eq!(buf, sentinel);
+
+        // Out-of-range AttackTypes (> 11) and zero damage rejected.
+        let mut bad_type = match intent {
+            Message::CombatIntentV2(v) => v,
+            _ => unreachable!(),
+        };
+        bad_type.attack_type = MAX_ATTACK_TYPE_VALUE + 1;
+        buf.clear();
+        assert_eq!(
+            encode_frame(&Message::CombatIntentV2(bad_type), 1, &mut buf),
+            Err(ProtocolError::InvalidEnumValue)
+        );
+        assert!(buf.is_empty());
+
+        let mut bad_dmg = match intent {
+            Message::CombatIntentV2(v) => v,
+            _ => unreachable!(),
+        };
+        bad_dmg.damage_delta = 0.0;
+        assert_eq!(
+            encode_frame(&Message::CombatIntentV2(bad_dmg), 1, &mut buf),
+            Err(ProtocolError::InvalidFloat)
+        );
+
+        // Accepted ACK with commit_seq == 0 rejected; rejected ACK with commit_seq != 0 rejected.
+        let mut bad_ack = match ack {
+            Message::CombatIntentAck(v) => v,
+            _ => unreachable!(),
+        };
+        bad_ack.commit_seq = 0;
+        assert_eq!(
+            encode_frame(&Message::CombatIntentAck(bad_ack), 1, &mut buf),
+            Err(ProtocolError::BoundsExceeded)
+        );
+        bad_ack.status = CombatIntentAckStatus::StalePhaseEpoch;
+        bad_ack.commit_seq = 9;
+        assert_eq!(
+            encode_frame(&Message::CombatIntentAck(bad_ack), 1, &mut buf),
+            Err(ProtocolError::BoundsExceeded)
+        );
+
+        // Commit with hp > max_hp or unknown flags rejected.
+        let mut bad_commit = match commit {
+            Message::CombatCommitV2(v) => v,
+            _ => unreachable!(),
+        };
+        bad_commit.authoritative_hp = 101.0;
+        assert_eq!(
+            encode_frame(&Message::CombatCommitV2(bad_commit), 1, &mut buf),
+            Err(ProtocolError::InvalidFloat)
+        );
+        bad_commit.authoritative_hp = 80.0;
+        bad_commit.commit_flags = 0x80;
+        assert_eq!(
+            encode_frame(&Message::CombatCommitV2(bad_commit), 1, &mut buf),
+            Err(ProtocolError::UnsupportedFlags)
+        );
+
+        // Wire mutation checks on CombatIntentV2: wrong channel, truncation, trailing byte, ForceKill bit.
+        buf.clear();
+        encode_frame(&intent, 1, &mut buf).unwrap();
+        let mut bad_chan = buf.clone();
+        bad_chan[5] = Channel::CriticalControl as u8;
+        assert_eq!(decode_frame(&bad_chan), Err(ProtocolError::InvalidChannel));
+
+        let mut trunc = buf[..buf.len() - 1].to_vec();
+        let new_plen = (trunc.len() - HEADER_SIZE) as u16;
+        trunc[10..12].copy_from_slice(&new_plen.to_le_bytes());
+        assert_eq!(decode_frame(&trunc), Err(ProtocolError::UnexpectedEof));
+
+        let mut trail = buf.clone();
+        trail.push(0x42);
+        let new_plen = (trail.len() - HEADER_SIZE) as u16;
+        trail[10..12].copy_from_slice(&new_plen.to_le_bytes());
+        assert_eq!(decode_frame(&trail), Err(ProtocolError::TrailingBytes));
+    }
+
+    #[test]
+    fn mc018_audit_non_combat_and_rejoin_roundtrip_and_invariants() {
+        let scope = RoomScope {
+            session_id: 0x1122_3344_5566_7788,
+            run_id: 42,
+            floor_index: 2,
+            room_x: 1,
+            room_y: -1,
+            room_gen: 3,
+            owner_epoch: 4,
+        };
+
+        let samples: Vec<Message> = vec![
+            Message::RejoinCharacterAck(RejoinCharacterAck {
+                session_id: 0x1122_3344_5566_7788,
+                guest_peer_id: 2,
+                rejoin_incarnation: 9,
+                has_existing_character: true,
+                character_rev: 17,
+            }),
+            Message::CoopLifeEvt(CoopLifeEvt {
+                run_id: 42,
+                actor_peer_id: 2,
+                rejoin_incarnation: 9,
+                life_kind: CoopLifeKind::ReviveCommit,
+                revive_tx_id: 501,
+                reviver_peer_id: 1,
+                hearts_paid: 2,
+            }),
+            Message::RoomClearBarrier(RoomClearBarrier {
+                room_scope: scope,
+                authority_epoch: 4,
+                wave_index: 2,
+                wave_total: 2,
+                remaining_actors: 0,
+                doors_unlocked: true,
+            }),
+            Message::SeasonWeatherSync(SeasonWeatherSync {
+                session_id: 0x1122_3344_5566_7788,
+                cult_epoch: 12,
+                season: WoolhavenSeason::Winter,
+                weather_event: WoolhavenWeatherEvent::Blizzard,
+                season_timestamp: 1450.5,
+                weather_end_timestamp: 1820.0,
+                winter_severity: 3,
+            }),
+            Message::PickupClaimIntent(PickupClaimIntent {
+                room_scope: scope,
+                claimant_peer_id: 2,
+                claim_tx_id: 9001,
+                source_kind: PickupSourceKind::TarotCustomTarget,
+                item_type: 19,
+                quantity: 1,
+                pos_x: 3.5,
+                pos_y: -2.25,
+            }),
+            Message::PickupClaimCommit(PickupClaimCommit {
+                room_scope: scope,
+                claim_tx_id: 9001,
+                winner_peer_id: 2,
+                source_kind: PickupSourceKind::RelicCustomTarget,
+                item_type: 19,
+                quantity: 1,
+                status: PickupClaimStatus::Granted,
+            }),
+        ];
+
+        let mut buf = Vec::new();
+        for msg in &samples {
+            buf.clear();
+            encode_frame(msg, 9, &mut buf).expect("encode valid non-combat/rejoin frame");
+            let (hdr, decoded) = decode_frame(&buf).expect("decode valid non-combat/rejoin frame");
+            assert_eq!(hdr.msg_type, msg.opcode());
+            assert_eq!(hdr.channel, msg.channel());
+            assert_eq!(&decoded, msg);
+        }
+
+        assert_eq!(samples[0].routing_lane(), RoutingLane::CriticalControl);
+        assert_eq!(samples[1].routing_lane(), RoutingLane::CriticalControl);
+        assert_eq!(samples[2].routing_lane(), RoutingLane::CombatReliable);
+        assert_eq!(samples[3].routing_lane(), RoutingLane::GeneralReliable);
+        assert_eq!(samples[4].routing_lane(), RoutingLane::GeneralReliable);
+        assert_eq!(samples[5].routing_lane(), RoutingLane::GeneralReliable);
+
+        let mut bad = Vec::new();
+        let mid_wave_unlock = Message::RoomClearBarrier(RoomClearBarrier {
+            room_scope: scope,
+            authority_epoch: 4,
+            wave_index: 1,
+            wave_total: 3,
+            remaining_actors: 0,
+            doors_unlocked: true,
+        });
+        assert_eq!(
+            encode_frame(&mid_wave_unlock, 9, &mut bad),
+            Err(ProtocolError::BoundsExceeded)
+        );
+        assert!(bad.is_empty());
+
+        let actors_left_unlock = Message::RoomClearBarrier(RoomClearBarrier {
+            room_scope: scope,
+            authority_epoch: 4,
+            wave_index: 3,
+            wave_total: 3,
+            remaining_actors: 1,
+            doors_unlocked: true,
+        });
+        assert_eq!(
+            encode_frame(&actors_left_unlock, 9, &mut bad),
+            Err(ProtocolError::BoundsExceeded)
+        );
+
+        let bad_revive = Message::CoopLifeEvt(CoopLifeEvt {
+            run_id: 42,
+            actor_peer_id: 2,
+            rejoin_incarnation: 9,
+            life_kind: CoopLifeKind::ReviveCommit,
+            revive_tx_id: 0,
+            reviver_peer_id: 0,
+            hearts_paid: 2,
+        });
+        assert_eq!(
+            encode_frame(&bad_revive, 9, &mut bad),
+            Err(ProtocolError::BoundsExceeded)
+        );
+
+        let default_season = Message::SeasonWeatherSync(SeasonWeatherSync {
+            session_id: 1,
+            cult_epoch: 1,
+            season: WoolhavenSeason::Default,
+            weather_event: WoolhavenWeatherEvent::Typhoon,
+            season_timestamp: 0.0,
+            weather_end_timestamp: 10.0,
+            winter_severity: 0,
+        });
+        buf.clear();
+        encode_frame(&default_season, 1, &mut buf).unwrap();
+        let (_, dec_def) = decode_frame(&buf).unwrap();
+        assert_eq!(dec_def, default_season);
+        buf[HEADER_SIZE + 12] = 2;
+        assert_eq!(decode_frame(&buf), Err(ProtocolError::InvalidEnumValue));
+    }
+
+    #[test]
+    fn mc018_sim_rejoin_zero_wipe_and_simultaneous_pickup_dedup() {
+        let current_incarnation: u32 = 4;
+        let mut acked_incarnation: Option<u32> = None;
+        let can_send_character = |acked: Option<u32>, cur: u32| acked == Some(cur);
+        assert!(!can_send_character(acked_incarnation, current_incarnation));
+
+        let stale_ack = RejoinCharacterAck {
+            session_id: 99,
+            guest_peer_id: 2,
+            rejoin_incarnation: 3,
+            has_existing_character: true,
+            character_rev: 5,
+        };
+        if stale_ack.rejoin_incarnation == current_incarnation {
+            acked_incarnation = Some(stale_ack.rejoin_incarnation);
+        }
+        assert!(!can_send_character(acked_incarnation, current_incarnation));
+
+        let live_ack = RejoinCharacterAck {
+            session_id: 99,
+            guest_peer_id: 2,
+            rejoin_incarnation: 4,
+            has_existing_character: true,
+            character_rev: 5,
+        };
+        if live_ack.rejoin_incarnation == current_incarnation {
+            acked_incarnation = Some(live_ack.rejoin_incarnation);
+        }
+        assert!(can_send_character(acked_incarnation, current_incarnation));
+
+        let mut claimed_txs = std::collections::HashSet::<u64>::new();
+        let mut granted_count = 0u32;
+        for peer in [1u8, 2u8, 2u8] {
+            let status = if claimed_txs.insert(777) {
+                granted_count += 1;
+                PickupClaimStatus::Granted
+            } else {
+                PickupClaimStatus::AlreadyClaimed
+            };
+            let commit = Message::PickupClaimCommit(PickupClaimCommit {
+                room_scope: RoomScope {
+                    session_id: 99,
+                    run_id: 10,
+                    floor_index: 1,
+                    room_x: 0,
+                    room_y: 0,
+                    room_gen: 1,
+                    owner_epoch: 2,
+                },
+                claim_tx_id: 777,
+                winner_peer_id: if status == PickupClaimStatus::Granted { peer } else { 1 },
+                source_kind: PickupSourceKind::TarotCustomTarget,
+                item_type: 4,
+                quantity: 1,
+                status,
+            });
+            let mut frame = Vec::new();
+            encode_frame(&commit, 4, &mut frame).unwrap();
+            let (_, decoded) = decode_frame(&frame).unwrap();
+            assert_eq!(decoded, commit);
+        }
+        assert_eq!(granted_count, 1);
     }
 }

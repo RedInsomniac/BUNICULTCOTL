@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     A conversation both games play in one place goes at the host's pace, as one
@@ -116,7 +116,7 @@ namespace COTLMP.Game
                 return null;
             string place = CoopSync.CurrentPlace();
             int run = CoopSync.CurrentRun;
-            if (place == null || !place.Contains("#")) return null;
+            if (!CombatRoomPolicy.IsCombatPlace(place)) return null;
             if (MissionaryRun != run)
             {
                 MissionaryRun = run;
@@ -531,7 +531,7 @@ namespace COTLMP.Game
         internal static int Gated, Pulled;
 
         private static bool InLeaderRoom(string Place) =>
-            Place != null && Place.Contains("#") && MMBiomeGeneration.BiomeGenerator.Instance?.CurrentRoom?.IsBoss == true && !IntroCoop.Apart;
+            CombatRoomPolicy.IsCombatPlace(Place) && (MMBiomeGeneration.BiomeGenerator.Instance?.CurrentRoom?.IsBoss == true || CombatRoomPolicy.IsStandaloneBossPlaceName(Place)) && !IntroCoop.Apart;
 
         /* The partner is on this run, standing, and could come in */
         private static bool PartnerOnRun => CoopSync.InSession && !CoopLife.PartnerFallen && SameStop(RoomSync.PartnerLastPlace, CoopSync.CurrentPlace());
@@ -703,7 +703,7 @@ namespace COTLMP.Game
 
         /* A conversation is held where the partner could come and isn't */
         private static bool ShouldHold(string Place) =>
-            CoopSync.InSession && Place != null && Place.Contains("#") && GameManager.IsDungeon(PlayerFarming.Location) && PartnerOnRun &&
+            CoopSync.InSession && CombatRoomPolicy.IsCombatPlace(Place) && GameManager.IsDungeon(PlayerFarming.Location) && PartnerOnRun &&
             RoomSync.PartnerPlace != Place && !IntroCoop.Apart && !Rejoin.Going && !InLeaderRoom(Place) && PlayerFarming.Instance != null;
 
         /* The conversation's box and its speech bubble (drawn apart from it) show or not */

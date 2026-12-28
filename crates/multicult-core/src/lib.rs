@@ -7,8 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub use multicult_protocol;
+pub mod combat_routing;
 pub mod cult_reconcile;
 pub mod map_path;
+pub mod session_guards;
 use multicult_protocol::{
     decode_frame, encode_frame, ActorRecord, Channel, CombatActionReq, CombatOutcomeEvt,
     CultClockSync, EventId, Goodbye, Hello, Message, PlayerHitConfirm, PlayerHitNotice,

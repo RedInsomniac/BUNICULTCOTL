@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     The joining player plays on the host's save, in memory only
@@ -193,21 +193,53 @@ namespace COTLMP.Game
             if (!Plugin.GlobalsInternal.IsServerCreator || DataManager.Instance == null)
                 return;
 
+            long CapturedPartnerEpoch = VersionCheck.PartnerEpoch;
+            if (!VersionCheck.IsPartnerCompatible() || CapturedPartnerEpoch <= 0 || VersionCheck.PartnerPeerId != From)
+            {
+                Plugin.Logger?.LogWarning($"[BUNICULT.Version] Host blocked SaveRequest from {From}: partner={VersionCheck.Partner ?? "unknown"} ({VersionCheck.PartnerBuildIdentity ?? "no-build-id"}), peer={VersionCheck.PartnerPeerId}, epoch={CapturedPartnerEpoch}");
+                return;
+            }
+
             /* Still in the lobby, loading, or in the opening: the save goes once our game is up */
             if (!Up)
             {
-                if (!Deferred)
-                {
-                    Deferred = true;
-                    Plugin.Logger?.LogInfo($"[COOP] Player {From} asks for our save, sent once our game is up");
-                    Plugin.MonoInstance.StartCoroutine(SendWhenUp(From));
-                }
+                if (!VersionGatePolicy.ShouldScheduleDeferredSave(Deferred, DeferredTarget, From) && DeferredPartnerEpoch == CapturedPartnerEpoch)
+                    return;
+                CancelDeferredSend();
+                Deferred = true;
+                DeferredTarget = From;
+                DeferredPartnerEpoch = CapturedPartnerEpoch;
+                int Epoch = ++SaveEpoch;
+                Plugin.Logger?.LogInfo($"[COOP] Player {From} asks for our save (epoch {Epoch}, partnerEpoch {CapturedPartnerEpoch}), sent once our game is up");
+                DeferredRoutine = Plugin.MonoInstance.StartCoroutine(SendWhenUp(From, Epoch, CapturedPartnerEpoch));
                 return;
             }
-            SendSave(From);
+            CancelDeferredSend();
+            DeferredTarget = From;
+            DeferredPartnerEpoch = CapturedPartnerEpoch;
+            int ImmediateEpoch = ++SaveEpoch;
+            SendSave(From, ImmediateEpoch, CapturedPartnerEpoch);
         }
 
         private static bool Deferred;
+        private static int SaveEpoch;
+        private static long DeferredPartnerEpoch;
+        private static uint DeferredTarget;
+        private static Coroutine DeferredRoutine;
+
+        internal static void CancelDeferredSend()
+        {
+            ++SaveEpoch;
+            if (DeferredRoutine != null && Plugin.MonoInstance != null)
+            {
+                try { Plugin.MonoInstance.StopCoroutine(DeferredRoutine); }
+                catch { }
+            }
+            DeferredRoutine = null;
+            Deferred = false;
+            DeferredTarget = 0;
+            DeferredPartnerEpoch = 0;
+        }
 
         /// <summary>
         /// Our game is loaded and standing (not the menu, the opening or a transition)
@@ -222,18 +254,31 @@ namespace COTLMP.Game
             }
         }
 
-        private static IEnumerator SendWhenUp(uint From)
+        private static IEnumerator SendWhenUp(uint From, int CapturedEpoch, long CapturedPartnerEpoch)
         {
-            while (!Up && CoopSync.InSession)
+            while (!Up && CoopSync.InSession && CapturedEpoch == SaveEpoch && CapturedPartnerEpoch == VersionCheck.PartnerEpoch)
                 yield return null;
+            if (CapturedEpoch != SaveEpoch || CapturedPartnerEpoch != VersionCheck.PartnerEpoch)
+                yield break;
             yield return new WaitForSecondsRealtime(1f);
+            if (CapturedEpoch != SaveEpoch || CapturedPartnerEpoch != VersionCheck.PartnerEpoch)
+                yield break;
             Deferred = false;
-            if (CoopSync.InSession && Plugin.GlobalsInternal.IsServerCreator)
-                SendSave(From);
+            DeferredRoutine = null;
+            SendSave(From, CapturedEpoch, CapturedPartnerEpoch);
         }
 
-        private static void SendSave(uint From)
+        private static void SendSave(uint From, int CapturedEpoch, long CapturedPartnerEpoch)
         {
+            if (!VersionGatePolicy.ShouldSendHostSave(
+                CapturedEpoch, SaveEpoch, CapturedPartnerEpoch, VersionCheck.PartnerEpoch,
+                CoopSync.InSession, Plugin.GlobalsInternal.IsServerCreator,
+                Up, DataManager.Instance != null, VersionCheck.IsPartnerCompatible(),
+                From, DeferredTarget, VersionCheck.PartnerPeerId))
+            {
+                Plugin.Logger?.LogWarning($"[BUNICULT.Version] Blocked SendSave to {From} (epoch {CapturedEpoch}/{SaveEpoch}, target={DeferredTarget}, partner={VersionCheck.Partner ?? "unknown"} / {VersionCheck.PartnerBuildIdentity ?? "no-build-id"})");
+                return;
+            }
             byte[] Save, Meta;
             CultSync.OnSaveSent();
             /* The host's Twitch keys are the host's own: they are out of the save while it is packed (on this
@@ -390,7 +435,7 @@ namespace COTLMP.Game
         internal static void Pause()
         {
             IntroCoop.Reset();
-            Waiting = Deferred = false;
+            Waiting = false; CancelDeferredSend();
             CultSync.Reset();
             Pieces = null;
             AskedAt = 0f;
@@ -403,7 +448,7 @@ namespace COTLMP.Game
         internal static void Forget(float Fade = 1f)
         {
             bool Was = IntroCoop.Reset() | Playing | Waiting;
-            Playing = Waiting = Deferred = false;
+            Playing = Waiting = false; CancelDeferredSend();
             CultSync.Reset();
             Pieces = null;
             AskedAt = 0f;

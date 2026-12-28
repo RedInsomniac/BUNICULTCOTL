@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     The game's games for two at one screen are played alone online
@@ -134,7 +134,7 @@ namespace COTLMP.Game
          * Knucklebones for two, at the cult's own table and at Ratau's or another player's in the world: the second
          * seat is the game's second player, here the partner's puppet, whose turn never comes
          */
-        private static readonly Type[] Tables = { typeof(Interaction_KnucklebonesBuilding), typeof(Interaction_Knucklebones) };
+        private static readonly Type[] Tables = { typeof(Interaction_KnucklebonesBuilding), typeof(Interaction_Knucklebones), typeof(Interaction_Flockade) };
 
         private static IEnumerable<MethodBase> TableMethods(string Name)
         {

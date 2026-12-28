@@ -37,6 +37,69 @@ namespace COTLMP.Game
         /* Counters for the test harness report */
         internal static int Sent, Received, Applied;
 
+        /* Per-run dedup for chest/boss tarot & relic drops */
+        private static int UnlockDropRun = -1;
+        private static readonly HashSet<int> SyncedTarotDrops = new();
+        private static readonly HashSet<int> SyncedRelicDrops = new();
+        private static bool SuppressUnlockDropRelay;
+
+        private static void EnsureUnlockDropRun()
+        {
+            int run = CoopSync.CurrentRun;
+            if (UnlockDropRun == run)
+                return;
+            UnlockDropRun = run;
+            SyncedTarotDrops.Clear();
+            SyncedRelicDrops.Clear();
+        }
+
+        internal static void OnUnlockDrop(BinaryReader Reader)
+        {
+            byte dropKind = Reader.ReadByte();
+            int itemId = Reader.ReadInt32();
+            if (!CoopSync.InSession || DataManager.Instance == null)
+                return;
+
+            EnsureUnlockDropRun();
+            bool prev = SuppressUnlockDropRelay;
+            SuppressUnlockDropRelay = true;
+            try
+            {
+                if (dropKind == 1)
+                {
+                    var card = (TarotCards.Card)itemId;
+                    SyncedTarotDrops.Add(itemId);
+                    if (DataManager.Instance.PlayerFoundTrinkets != null && !DataManager.Instance.PlayerFoundTrinkets.Contains(card))
+                        DataManager.Instance.PlayerFoundTrinkets.Add(card);
+                    var player = PlayerFarming.Instance;
+                    if (player != null && LocationManager.LocationIsDungeon(PlayerFarming.Location) &&
+                        !PlayerFleeceManager.FleecePreventTarotCards() && !TrinketManager.HasTrinket(card, player))
+                    {
+                        TrinketManager.AddTrinket(new TarotCards.TarotCard(card, 0), player);
+                    }
+                    ++Applied;
+                    Plugin.Logger?.LogInfo($"[COOP] Synced chest/boss tarot drop {card}");
+                }
+                else if (dropKind == 2)
+                {
+                    var relic = (RelicType)itemId;
+                    SyncedRelicDrops.Add(itemId);
+                    if (relic != RelicType.None && (DataManager.Instance.PlayerFoundRelics == null || !DataManager.Instance.PlayerFoundRelics.Contains(relic)))
+                        DataManager.UnlockRelic(relic);
+                    ++Applied;
+                    Plugin.Logger?.LogInfo($"[COOP] Synced chest/boss relic unlock {relic}");
+                }
+            }
+            catch (Exception e)
+            {
+                Plugin.Logger?.LogWarning($"[COOP] Syncing chest/boss unlock drop failed: {e.Message}");
+            }
+            finally
+            {
+                SuppressUnlockDropRelay = prev;
+            }
+        }
+
         /// <summary>
         /// Both players dealt the same cards at a reader (as before 0.3.6); off: each draws their own
         /// </summary>
@@ -116,6 +179,42 @@ namespace COTLMP.Game
                 {
                     Plugin.Logger?.LogWarning($"[COOP] Sending the tarot cards failed: {e.Message}");
                 }
+            }
+
+            [HarmonyPatch(typeof(TarotCustomTarget), nameof(TarotCustomTarget.Create))]
+            [HarmonyPostfix]
+            private static void OnTarotCustomTargetCreate(TarotCards.Card CardType)
+            {
+                if (!CoopSync.InSession || SuppressUnlockDropRelay)
+                    return;
+                EnsureUnlockDropRun();
+                int id = (int)CardType;
+                if (!SyncedTarotDrops.Add(id))
+                    return;
+                CoopSync.Send(CoopSync.Kind.UnlockDrop, Writer =>
+                {
+                    Writer.Write((byte)1);
+                    Writer.Write(id);
+                });
+                ++Sent;
+            }
+
+            [HarmonyPatch(typeof(RelicCustomTarget), nameof(RelicCustomTarget.Create))]
+            [HarmonyPostfix]
+            private static void OnRelicCustomTargetCreate(RelicType relicType)
+            {
+                if (!CoopSync.InSession || SuppressUnlockDropRelay || relicType == RelicType.None)
+                    return;
+                EnsureUnlockDropRun();
+                int id = (int)relicType;
+                if (!SyncedRelicDrops.Add(id))
+                    return;
+                CoopSync.Send(CoopSync.Kind.UnlockDrop, Writer =>
+                {
+                    Writer.Write((byte)2);
+                    Writer.Write(id);
+                });
+                ++Sent;
             }
         }
     }

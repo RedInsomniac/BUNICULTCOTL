@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     One player runs the enemies of a dungeon room, the other follows
@@ -61,10 +61,10 @@ namespace COTLMP.Game
         /// Enemies come in with their own spawn animation (out of the ground, down from above),
         /// run by their own scripts. They are only taken over once that is done.
         /// </summary>
-        private const float SettleTime = 1.5f;
+        private const float SettleTime = 0.35f;
 
-        private const float SnapshotInterval = 0.1f;
-        private const float FollowRate = 14f;
+        private const float SnapshotInterval = 0.05f;
+        private const float FollowRate = 18f;
         /// <summary>
         /// An enemy with no fresh owner pose resumes native control.
         /// </summary>
@@ -312,8 +312,20 @@ namespace COTLMP.Game
         /// </summary>
         private static void Follow(Health Enemy, string Id)
         {
-            if (Enemy == null || FollowedEnemies.ContainsKey(Enemy) || !Id.StartsWith(MyPlace + "|", StringComparison.Ordinal))
+            if (Enemy == null || !Id.StartsWith(MyPlace + "|", StringComparison.Ordinal))
                 return;
+
+            if (FollowedEnemies.TryGetValue(Enemy, out var Existing))
+            {
+                int TargetKey = Hash(Id);
+                if (FollowedByHash.TryGetValue(TargetKey, out var Mapped) && ReferenceEquals(Mapped, Existing))
+                    return;
+                Thaw(Existing);
+                FollowedEnemies.Remove(Enemy);
+                foreach (var Pair in new List<KeyValuePair<int, Followed>>(FollowedByHash))
+                    if (ReferenceEquals(Pair.Value, Existing))
+                        FollowedByHash.Remove(Pair.Key);
+            }
 
             /* Pots and other breakables only share their health; units are the ones that move and attack */
             if (Enemy.GetComponent<UnitObject>() == null)
@@ -405,7 +417,7 @@ namespace COTLMP.Game
         /// </summary>
         private static bool IsLeader(UnitObject Unit) =>
             Unit.IsBoss || Unit.GetComponentInParent<BossIntro>() != null || Unit.GetComponentInParent<DeathCatController>() != null ||
-            PlayerFarming.Location == FollowerLocation.Boss_5;
+            CoopSync.IsStandaloneBossArena();
 
         /// <summary>
         /// Gives the enemies back their own minds, when the owner left or we became the owner.
@@ -697,17 +709,24 @@ namespace COTLMP.Game
             /* Blame the nearest of our enemies, the game's hit reactions look at the attacker */
             GameObject Attacker = null;
             float Best = float.MaxValue;
-            foreach (Health Enemy in Health.team2)
+            var Team2 = Health.team2;
+            if (Team2 != null)
             {
-                if (Enemy == null)
-                    continue;
-                float Distance = (Enemy.transform.position - Location).sqrMagnitude;
-                if (Distance < Best)
+                for (int i = 0; i < Team2.Count; i++)
                 {
-                    Best = Distance;
-                    Attacker = Enemy.gameObject;
+                    Health Enemy = Team2[i];
+                    if (Enemy == null)
+                        continue;
+                    float Distance = (Enemy.transform.position - Location).sqrMagnitude;
+                    if (Distance < Best)
+                    {
+                        Best = Distance;
+                        Attacker = Enemy.gameObject;
+                    }
                 }
             }
+            if (Attacker == null)
+                Attacker = Plugin.MonoInstance != null ? Plugin.MonoInstance.gameObject : null;
             if (Attacker == null)
                 return;
 

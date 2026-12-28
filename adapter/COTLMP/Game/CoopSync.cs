@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Shared dungeon runs: same layout for both players and shared enemy health
@@ -132,7 +132,13 @@ namespace COTLMP.Game
             /* FinalBoss: our step in the final fight (refused / knelt / the boss fell) */
             FinalChoice = 55,
             /* RunClock: how long the host's run has gone, its death screen's time for both */
-            RunClock = 56
+            RunClock = 56,
+            /* CultClock: Woolhaven SeasonsManager host->guest sync */
+            SeasonWeather = 57,
+            /* CoopSync: shielded enemy shield break sync */
+            ShieldBroken = 58,
+            /* SharedTarot: chest/boss TarotCustomTarget & RelicCustomTarget unlock/grant sync */
+            UnlockDrop = 59
         }
 
         /// <summary>
@@ -183,6 +189,8 @@ namespace COTLMP.Game
         /// </summary>
         internal static int CurrentRun => RunId;
         private static readonly Dictionary<string, float> Outgoing = new();
+        private static readonly List<KeyValuePair<string, float>> FlushBatch = new();
+        private static float LastFlushAt = -1f;
         private static bool ApplyingRemote;
         private static int RegistryEpoch;
         private sealed class KillTicket
@@ -192,6 +200,9 @@ namespace COTLMP.Game
             public float MaxHP;
         }
         private static readonly Dictionary<Health, KillTicket> PendingKills = new();
+        private static readonly Dictionary<Health, KillTicket> PendingDamageRetries = new();
+        private static readonly Dictionary<Health, float> LastObservedMaxHp = new();
+        private static readonly Dictionary<Health, float> LastObservedFraction = new();
 
         /* Counters for the test harness report */
         internal static int EnemiesSeen, HitsSent, HitsApplied, KillsApplied, HealthReceived, UnknownReceived;
@@ -323,8 +334,16 @@ namespace COTLMP.Game
 
                         if (!Fractions.TryGetValue(Id, out float Known) || Fraction < Known)
                             Fractions[Id] = Fraction;
-                        if (Run == RunId && EnemiesById.TryGetValue(Id, out Health Enemy) && Enemy != null)
-                            ApplyFraction(Id, Enemy);
+                        if (Run == RunId)
+                        {
+                            if (!EnemiesById.TryGetValue(Id, out Health Enemy) || Enemy == null)
+                            {
+                                SweepActiveEnemies();
+                                EnemiesById.TryGetValue(Id, out Enemy);
+                            }
+                            if (Enemy != null)
+                                ApplyFraction(Id, Enemy);
+                        }
                     }
                     break;
                 }
@@ -427,7 +446,7 @@ namespace COTLMP.Game
                     break;
 
                 case Kind.ModVersion:
-                    VersionCheck.OnVersion(Reader);
+                    VersionCheck.OnVersion(From, Reader);
                     break;
 
                 case Kind.PatchReport:
@@ -448,6 +467,18 @@ namespace COTLMP.Game
 
                 case Kind.RunClock:
                     RunClock.OnRelay(Reader);
+                    break;
+
+                case Kind.SeasonWeather:
+                    CultClock.OnSeasonWeather(Reader);
+                    break;
+
+                case Kind.ShieldBroken:
+                    OnShieldBroken(Reader);
+                    break;
+
+                case Kind.UnlockDrop:
+                    SharedTarot.OnUnlockDrop(Reader);
                     break;
 
                 case Kind.UpdateSuggest:
@@ -664,10 +695,51 @@ namespace COTLMP.Game
 
         /* ENEMIES ************************************************************/
 
+        private static readonly HashSet<string> PendingShieldBreaks = new();
+        private static bool ApplyingShieldBreak;
+
+        private static void OnShieldBroken(BinaryReader Reader)
+        {
+            string Id = Reader.ReadString();
+            if (string.IsNullOrEmpty(Id))
+                return;
+            if (!EnemiesById.TryGetValue(Id, out Health Enemy) || Enemy == null)
+            {
+                PendingShieldBreaks.Add(Id);
+                return;
+            }
+            ApplyShieldBreak(Enemy);
+        }
+
+        private static void ApplyShieldBreak(Health Enemy)
+        {
+            if (Enemy == null || !Enemy.HasShield)
+                return;
+            bool prev = ApplyingShieldBreak;
+            ApplyingShieldBreak = true;
+            try
+            {
+                Enemy.HasShield = false;
+                Enemy.HandleShieldBreak(Health.AttackFlags.Penetration, 0f);
+            }
+            catch (Exception e)
+            {
+                Plugin.Logger?.LogWarning($"[COOP] Shield break sync failed: {e.Message}");
+            }
+            finally
+            {
+                ApplyingShieldBreak = prev;
+            }
+        }
+
         private static void ResetEnemies()
         {
             ++RegistryEpoch;
             PendingKills.Clear();
+            PendingDamageRetries.Clear();
+            PendingShieldBreaks.Clear();
+            LastObservedMaxHp.Clear();
+            LastObservedFraction.Clear();
             EnemyIds.Clear();
             EnemiesById.Clear();
             Counters.Clear();
@@ -682,38 +754,47 @@ namespace COTLMP.Game
 
         private static IEnumerator ReconcileEnemies()
         {
-            var Wait = new WaitForSecondsRealtime(0.25f);
+            var Wait = new WaitForSecondsRealtime(0.05f);
             while (true)
             {
                 yield return Wait;
-                if (!InSession || CurrentRun == 0 || RoomSync.NativeSceneBusy) continue;
-                try
+                if (!InSession || CurrentRun == 0) continue;
+                SweepActiveEnemies();
+            }
+        }
+
+        internal static void SweepActiveEnemies()
+        {
+            if (!InSession || CurrentRun == 0) return;
+            try
+            {
+                var Generator = BiomeGenerator.Instance;
+                var Room = Generator?.CurrentRoom;
+                bool StandaloneBoss = IsStandaloneBossArena();
+                bool HasActiveRoom = Room != null && Room.GameObject != null && Room.GameObject.activeInHierarchy;
+                if (!HasActiveRoom && !StandaloneBoss) return;
+                string Place = CurrentPlace();
+                if (!CombatRoomPolicy.IsCombatPlace(Place, StandaloneBoss)) return;
+                var RoomScene = HasActiveRoom ? Room.GameObject.scene : SceneManager.GetActiveScene();
+                foreach (Health Enemy in new List<Health>(Health.team2))
                 {
-                    var Generator = BiomeGenerator.Instance;
-                    var Room = Generator?.CurrentRoom;
-                    if (Room == null || Room.GameObject == null || !Room.GameObject.activeInHierarchy) continue;
-                    string Place = CurrentPlace();
-                    if (Place == null || !Place.Contains("#")) continue;
-                    foreach (Health Enemy in new List<Health>(Health.team2))
-                    {
-                        if (Enemy == null || EnemyIds.ContainsKey(Enemy) || Enemy.isPlayer || !Enemy.enabled ||
-                            !Enemy.gameObject.activeInHierarchy || Enemy.HP <= 0f || Enemy.totalHP <= 0f ||
-                            Enemy.GetComponent<UnitObject>() == null || !Enemy.transform.IsChildOf(Room.GameObject.transform))
-                            continue;
-                        if (CurrentPlace() != Place) break;
-                        Register(Enemy);
-                    }
+                    if (Enemy == null || Enemy.isPlayer || !Enemy.enabled ||
+                        !Enemy.gameObject.activeInHierarchy || Enemy.HP <= 0f || Enemy.totalHP <= 0f ||
+                        Enemy.gameObject.scene != RoomScene)
+                        continue;
+                    if (CurrentPlace() != Place) break;
+                    Register(Enemy);
                 }
-                catch (Exception e)
-                {
-                    PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"[MC013] Enemy reconcile failed: {e.Message}");
-                }
+            }
+            catch (Exception e)
+            {
+                PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"[MC018] Enemy sweep failed: {e.Message}");
             }
         }
 
         private static void Register(Health Enemy)
         {
-            if (!InSession || Enemy == null || EnemyIds.ContainsKey(Enemy))
+            if (!InSession || Enemy == null || Enemy.isPlayer)
                 return;
 
             /* Projectiles have health too (so they can be hit back), but each side fires its own */
@@ -721,8 +802,18 @@ namespace COTLMP.Game
                 return;
 
             string Place = CurrentPlace();
-            if (Place == null || !Place.Contains("#"))
+            if (!CombatRoomPolicy.IsCombatPlace(Place, IsStandaloneBossArena()))
                 return;
+
+            if (EnemyIds.TryGetValue(Enemy, out string ExistingId))
+            {
+                float Sent = SentFraction.TryGetValue(ExistingId, out float KnownSent) ? KnownSent : 1f;
+                if (!CombatRoomPolicy.NeedsReregistration(Place, ExistingId, Sent, Enemy.HP, Enemy.totalHP))
+                    return;
+                EnemyIds.Remove(Enemy);
+                if (EnemiesById.TryGetValue(ExistingId, out Health Mapped) && ReferenceEquals(Mapped, Enemy))
+                    EnemiesById.Remove(ExistingId);
+            }
 
             string Name = Enemy.gameObject.name.Replace("(Clone)", "").Trim();
             string Group = Place + "|" + Name;
@@ -732,7 +823,10 @@ namespace COTLMP.Game
             string Id = Group + "|" + Ordinal;
             EnemyIds[Enemy] = Id;
             EnemiesById[Id] = Enemy;
-            SentFraction[Id] = 1f;
+            float InitialFraction = Enemy.totalHP > 0f ? Mathf.Clamp01(Enemy.HP / Enemy.totalHP) : 1f;
+            SentFraction[Id] = InitialFraction;
+            LastObservedMaxHp[Enemy] = Enemy.totalHP;
+            LastObservedFraction[Enemy] = InitialFraction;
             ++EnemiesSeen;
 
             if (RemoteFraction.ContainsKey(Id))
@@ -769,10 +863,47 @@ namespace COTLMP.Game
             {
                 if (Target > 0.01f)
                 {
-                    // Do not write HP through native cutscenes/protected boss phases.
-                    if (!NativeDamageReady(Enemy)) return;
+                    // EnemyDeathCatBoss stays invincible during eye-forwarding phases (EnemyDeathCatEye.cs:496-508);
+                    // allow its verified remote HP drop to converge its HP and boss HUD without fighting invincible.
+                    bool EyeForwardedBoss = Enemy.invincible && !Enemy.untouchable && Enemy.enabled &&
+                        Enemy.gameObject.activeInHierarchy && Enemy.team == Health.Team.Team2 &&
+                        Enemy.GetComponent<EnemyDeathCatBoss>() != null && !RoomSync.NativeSceneBusy;
+
+                    // Do not write HP through native cutscenes/protected boss phases; retry briefly if spawning.
+                    if (!NativeDamageReady(Enemy) && !EyeForwardedBoss)
+                    {
+                        RequestNonLethalRetry(Id, Enemy);
+                        return;
+                    }
                     SentFraction[Id] = Mathf.Min(SentFraction.TryGetValue(Id, out float Sent) ? Sent : 1f, Fraction);
-                    Enemy.HP = Target;
+                    LastObservedMaxHp[Enemy] = Enemy.totalHP;
+                    LastObservedFraction[Enemy] = Fraction;
+                    float Delta = Mathf.Max(0f, Enemy.HP - Target);
+                    bool NativeHitApplied = false;
+                    // Skip native DealDamage on sub-parts that forward damage to a parent Health (DeathCatEye,
+                    // Millipede segments) and on Eye-shielded DeathCatBoss so parent HP is never double-applied.
+                    if (Delta > 0.01f && !EyeForwardedBoss && !IsForwardedSubPart(Enemy))
+                    {
+                        // Non-null, non-Enemy, non-PlayerFarming attacker: satisfies EnemyWormBoss/EnemyFrogBoss
+                        // Attacker.transform.position, satisfies EnemyYngyaBoss (Attacker != base.gameObject),
+                        // and avoids double-triggering local player tarot/fervour drops.
+                        GameObject RemoteAttacker = Plugin.MonoInstance != null ? Plugin.MonoInstance.gameObject : Enemy.gameObject;
+                        try
+                        {
+                            float SafeDelta = Mathf.Min(Delta, Mathf.Max(0f, Enemy.HP - 0.05f));
+                            if (SafeDelta > 0.001f)
+                                NativeHitApplied = Enemy.DealDamage(SafeDelta, RemoteAttacker, Enemy.transform.position, true, Health.AttackTypes.Melee, true, (Health.AttackFlags)0);
+                        }
+                        catch (Exception e)
+                        {
+                            PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"[MC018] Native remote DealDamage fallback: {e.Message}");
+                        }
+                    }
+                    // Bidirectional clamp: converge exact synced HP whether local modifiers under- or over-applied DealDamage.
+                    if (Mathf.Abs(Enemy.HP - Target) > 0.01f)
+                        Enemy.HP = Mathf.Max(0.05f, Target);
+                    if (!NativeHitApplied)
+                        RefreshRemoteHitVisuals(Enemy);
                     ++HitsApplied;
                 }
                 else
@@ -790,11 +921,94 @@ namespace COTLMP.Game
         /// Kills our copy of an enemy the other player killed. An enemy that is still
         /// spawning or briefly invincible refuses damage, so keep trying for a while.
         /// </summary>
+        internal static bool IsStandaloneBossArena()
+        {
+            FollowerLocation Loc = PlayerFarming.Location;
+            if (Loc == FollowerLocation.Boss_1 || Loc == FollowerLocation.Boss_2 ||
+                Loc == FollowerLocation.Boss_3 || Loc == FollowerLocation.Boss_4 ||
+                Loc == FollowerLocation.Boss_5 || Loc == FollowerLocation.Boss_Wolf ||
+                Loc == FollowerLocation.Boss_Yngya || Loc == FollowerLocation.Yngya_Room)
+                return true;
+            return DeathCatController.Instance != null;
+        }
+
+        private static bool IsForwardedSubPart(Health Enemy)
+        {
+            if (Enemy == null) return false;
+            if (Enemy.GetComponent<EnemyDeathCatEye>() != null) return true;
+            var Millipede = Enemy.GetComponentInParent<EnemyMillipede>();
+            if (Millipede != null && Millipede.health != null && !ReferenceEquals(Millipede.health, Enemy))
+                return true;
+            return false;
+        }
+
         private static bool NativeDamageReady(Health Enemy)
         {
             bool Spawning = Enemy.state != null && (Enemy.state.CURRENT_STATE == StateMachine.State.SpawnIn || Enemy.state.CURRENT_STATE == StateMachine.State.InActive);
+            bool ShieldedNeutral = Enemy.team != Health.Team.Team2 && !Enemy.IsCharmedEnemy;
             return CombatRoomPolicy.CanApplyNativeDamage(!RoomSync.NativeSceneBusy, Enemy.enabled && Enemy.gameObject.activeInHierarchy,
-                Enemy.invincible, Enemy.untouchable, Spawning, Enemy.HP > 0f);
+                Enemy.invincible || ShieldedNeutral, Enemy.untouchable, Spawning, Enemy.HP > 0f);
+        }
+
+        // Keep overhead HP bar, boss HUD bar, and native hit-flash in sync when the partner damages an enemy.
+        private static void RefreshRemoteHitVisuals(Health Enemy)
+        {
+            if (Enemy == null) return;
+            try
+            {
+                Enemy.GetComponent<ShowHPBar>()?.OnHit(null, Enemy.transform.position, Health.AttackTypes.Melee, false);
+                Enemy.GetComponentInChildren<SimpleSpineFlash>()?.FlashFillRed();
+                if (UIBossHUD.Instance != null && UIBossHUD.Instance.gameObject.activeInHierarchy)
+                    UIBossHUD.Instance.OnBossHit(null, Enemy.transform.position, Health.AttackTypes.Melee, false);
+                if (DoubleUIBossHUD.Instance != null && DoubleUIBossHUD.Instance.gameObject.activeInHierarchy)
+                {
+                    DoubleUIBossHUD.Instance.OnBoss1Hit(null, Enemy.transform.position, Health.AttackTypes.Melee, false);
+                    DoubleUIBossHUD.Instance.OnBoss2Hit(null, Enemy.transform.position, Health.AttackTypes.Melee, false);
+                }
+            }
+            catch (Exception e)
+            {
+                PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"[MC018] Remote hit visual refresh failed: {e.Message}");
+            }
+        }
+
+        private static void RequestNonLethalRetry(string Id, Health Enemy)
+        {
+            if (!InSession || CurrentRun == 0 || Enemy == null || Enemy.HP <= 0f || PendingDamageRetries.ContainsKey(Enemy))
+                return;
+            string Place = CurrentPlace();
+            if (string.IsNullOrEmpty(Place)) return;
+            var Ticket = new KillTicket { Run = CurrentRun, Place = Place, Epoch = RegistryEpoch, MaxHP = Enemy.totalHP };
+            PendingDamageRetries.Add(Enemy, Ticket);
+            Plugin.MonoInstance.StartCoroutine(RetryNonLethalDamage(Id, Enemy, Ticket));
+        }
+
+        private static IEnumerator RetryNonLethalDamage(string Id, Health Enemy, KillTicket Ticket)
+        {
+            var Wait = new WaitForSecondsRealtime(0.1f);
+            try
+            {
+                for (int Try = 0; Try < 20 && Enemy != null && Enemy.HP > 0f; Try++)
+                {
+                    yield return Wait;
+                    if (Enemy == null || !RemoteFraction.TryGetValue(Id, out float Fraction))
+                        yield break;
+                    float Target = Fraction * Enemy.totalHP;
+                    if (!CombatRoomPolicy.CanRetryNonLethalDamage(InSession, Ticket.Run, CurrentRun, Ticket.Place, CurrentPlace(),
+                        Ticket.Epoch, RegistryEpoch, Ticket.MaxHP, Enemy.totalHP, Target, Enemy.HP))
+                        yield break;
+                    if (NativeDamageReady(Enemy))
+                    {
+                        ApplyFraction(Id, Enemy);
+                        yield break;
+                    }
+                }
+            }
+            finally
+            {
+                if (PendingDamageRetries.TryGetValue(Enemy, out var Current) && ReferenceEquals(Current, Ticket))
+                    PendingDamageRetries.Remove(Enemy);
+            }
         }
 
         private static void RequestKill(Health Enemy)
@@ -835,9 +1049,13 @@ namespace COTLMP.Game
                                 Drops.Add((Drop, Drop.enabled));
                                 Drop.enabled = false;
                             }
-                            // One native lethal attempt; never clear invulnerability, set HP, or ForceKill.
-                            Accepted = Enemy.DealDamage(Enemy.HP + 1f, PlayerFarming.Instance.gameObject,
-                                Enemy.transform.position, false, Health.AttackTypes.Melee, true);
+                            // One native lethal attempt scaled for HasShield/protector/DamageModifier (never ForceKill).
+                            float ProtectorMult = Enemy.protector != null ? Enemy.protector.damageMultiplier : 1f;
+                            float LethalAmount = CombatRoomPolicy.ComputeLethalDamage(
+                                Enemy.HP, Enemy.HasShield, ProtectorMult, Enemy.MeleeAttackVulnerability, Enemy.DamageModifier);
+                            Health.AttackFlags KillFlags = Enemy.HasShield ? Health.AttackFlags.Penetration : (Health.AttackFlags)0;
+                            Accepted = Enemy.DealDamage(LethalAmount, PlayerFarming.Instance.gameObject,
+                                Enemy.transform.position, true, Health.AttackTypes.Melee, true, KillFlags);
                             if (Accepted && (Enemy == null || Enemy.HP <= 0f))
                                 ++KillsApplied;
                         }
@@ -868,15 +1086,104 @@ namespace COTLMP.Game
 
         private static void OnHealthChanged(Health Enemy)
         {
-            if (ApplyingRemote || !EnemyIds.TryGetValue(Enemy, out string Id) || Enemy.totalHP <= 0f)
+            if (ApplyingRemote || Enemy == null || Enemy.totalHP <= 0f)
                 return;
 
+            if (!EnemyIds.TryGetValue(Enemy, out string Id))
+            {
+                if (!CombatRoomPolicy.ShouldRegisterOnDamage(InSession, Enemy.isPlayer, Enemy.team == Health.Team.Team2, ApplyingRemote, Enemy.totalHP))
+                    return;
+                Register(Enemy);
+                if (!EnemyIds.TryGetValue(Enemy, out Id))
+                    return;
+            }
+            else if (CombatRoomPolicy.ShouldRegisterOnDamage(InSession, Enemy.isPlayer, Enemy.team == Health.Team.Team2, ApplyingRemote, Enemy.totalHP))
+            {
+                float KnownSent = SentFraction.TryGetValue(Id, out float PrevSent) ? PrevSent : 1f;
+                if (CombatRoomPolicy.NeedsReregistration(CurrentPlace(), Id, KnownSent, Enemy.HP, Enemy.totalHP))
+                {
+                    Register(Enemy);
+                    if (!EnemyIds.TryGetValue(Enemy, out Id))
+                        return;
+                }
+            }
+
             float Fraction = Mathf.Clamp01(Enemy.HP / Enemy.totalHP);
+            float PrevMax = LastObservedMaxHp.TryGetValue(Enemy, out float KnownMax) ? KnownMax : Enemy.totalHP;
+            float PrevFrac = LastObservedFraction.TryGetValue(Enemy, out float KnownFrac) ? KnownFrac : Fraction;
+            LastObservedMaxHp[Enemy] = Enemy.totalHP;
+            LastObservedFraction[Enemy] = Fraction;
+
+            if (CombatRoomPolicy.DetectBossPhaseOrHealReset(PrevMax, Enemy.totalHP, PrevFrac, Fraction))
+            {
+                SentFraction[Id] = Fraction;
+                RemoteFraction[Id] = Fraction;
+                PendingKills.Remove(Enemy);
+                PendingDamageRetries.Remove(Enemy);
+                return;
+            }
+
             if (SentFraction.TryGetValue(Id, out float Sent) && Fraction >= Sent - 0.001f)
                 return;
 
             SentFraction[Id] = Fraction;
             Outgoing[Id] = Fraction;
+
+            float Elapsed = LastFlushAt < 0f ? 1f : Time.realtimeSinceStartup - LastFlushAt;
+            if (CombatRoomPolicy.ShouldFlushImmediately(Fraction, Outgoing.Count, Elapsed, 0.016f))
+                FlushOutgoing();
+        }
+
+        private static void FlushOutgoing()
+        {
+            if (Outgoing.Count == 0)
+                return;
+
+            if (!InSession)
+            {
+                Outgoing.Clear();
+                return;
+            }
+
+            LastFlushAt = Time.realtimeSinceStartup;
+            FlushBatch.Clear();
+            FlushBatch.AddRange(Outgoing);
+            Outgoing.Clear();
+            int BatchRun = RunId;
+
+            /* Keep packets well under the server's size limit */
+            for (int Start = 0; Start < FlushBatch.Count; Start += 16)
+            {
+                int End = Math.Min(FlushBatch.Count, Start + 16);
+                try
+                {
+                    Send(Kind.EnemyHealth, Writer =>
+                    {
+                        Writer.Write(BatchRun);
+                        Writer.Write((byte)(End - Start));
+                        for (int Index = Start; Index < End; Index++)
+                        {
+                            Writer.Write(FlushBatch[Index].Key);
+                            Writer.Write(FlushBatch[Index].Value);
+                            COTLMP.Shadow.ShadowAdapter.ObserveLocalEnemyDamage(FlushBatch[Index].Key, FlushBatch[Index].Value);
+                        }
+                    });
+                    HitsSent += End - Start;
+                }
+                catch (Exception e)
+                {
+                    // A synchronous send failure cannot silently consume health updates.
+                    // Transport acceptance is still not delivery acknowledgement.
+                    if (RunId == BatchRun && InSession)
+                        for (int Index = Start; Index < End; Index++)
+                        {
+                            var Pair = FlushBatch[Index];
+                            if (!Outgoing.TryGetValue(Pair.Key, out var Pending) || Pair.Value < Pending)
+                                Outgoing[Pair.Key] = Pair.Value;
+                        }
+                    PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"Sending enemy health failed: {e.Message}");
+                }
+            }
         }
 
         /// <summary>
@@ -884,8 +1191,7 @@ namespace COTLMP.Game
         /// </summary>
         private static IEnumerator Flush()
         {
-            var Wait = new WaitForSecondsRealtime(0.025f);
-            List<KeyValuePair<string, float>> Batch = new();
+            var Wait = new WaitForSecondsRealtime(0.016f);
             float NextAnnounce = 0f;
 
             while (true)
@@ -906,53 +1212,7 @@ namespace COTLMP.Game
                     }
                 }
 
-                if (Outgoing.Count == 0)
-                    continue;
-
-                if (!InSession)
-                {
-                    Outgoing.Clear();
-                    continue;
-                }
-
-                Batch.Clear();
-                Batch.AddRange(Outgoing);
-                Outgoing.Clear();
-                int BatchRun = RunId;
-
-                /* Keep packets well under the server's size limit */
-                for (int Start = 0; Start < Batch.Count; Start += 16)
-                {
-                    int End = Math.Min(Batch.Count, Start + 16);
-                    try
-                    {
-                        Send(Kind.EnemyHealth, Writer =>
-                        {
-                            Writer.Write(BatchRun);
-                            Writer.Write((byte)(End - Start));
-                            for (int Index = Start; Index < End; Index++)
-                            {
-                                Writer.Write(Batch[Index].Key);
-                                Writer.Write(Batch[Index].Value);
-                                COTLMP.Shadow.ShadowAdapter.ObserveLocalEnemyDamage(Batch[Index].Key, Batch[Index].Value);
-                            }
-                        });
-                        HitsSent += End - Start;
-                    }
-                    catch (Exception e)
-                    {
-                        // A synchronous send failure cannot silently consume health updates.
-                        // Transport acceptance is still not delivery acknowledgement.
-                        if (RunId == BatchRun && InSession)
-                            for (int Index = Start; Index < End; Index++)
-                            {
-                                var Pair = Batch[Index];
-                                if (!Outgoing.TryGetValue(Pair.Key, out var Pending) || Pair.Value < Pending)
-                                    Outgoing[Pair.Key] = Pair.Value;
-                            }
-                        PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"Sending enemy health failed: {e.Message}");
-                    }
-                }
+                FlushOutgoing();
             }
         }
 
@@ -961,6 +1221,24 @@ namespace COTLMP.Game
         [HarmonyPatch]
         private static class CoopSyncPatches
         {
+            [HarmonyPatch(typeof(Health), nameof(Health.DealDamage))]
+            [HarmonyPrefix]
+            private static void ShieldBreakPrefix(Health __instance, out bool __state)
+            {
+                __state = __instance != null && __instance.HasShield && !ApplyingShieldBreak;
+            }
+
+            [HarmonyPatch(typeof(Health), nameof(Health.DealDamage))]
+            [HarmonyPostfix]
+            private static void ShieldBreakPostfix(Health __instance, bool __state)
+            {
+                if (!__state || __instance == null || __instance.HasShield || !InSession || ApplyingShieldBreak)
+                    return;
+                if (!EnemyIds.TryGetValue(__instance, out string Id) || string.IsNullOrEmpty(Id))
+                    return;
+                Send(Kind.ShieldBroken, Writer => Writer.Write(Id));
+            }
+
             [HarmonyPatch(typeof(GameManager), nameof(GameManager.NewRun))]
             [HarmonyPostfix]
             private static void NewRun(FollowerLocation location)
@@ -1029,6 +1307,46 @@ namespace COTLMP.Game
                     UnityEngine.Random.InitState(Mix(__instance.Seed, 0x5eed));
             }
 
+            [HarmonyPatch(typeof(BiomeRoom), nameof(BiomeRoom.Activate))]
+            [HarmonyPostfix]
+            private static void AfterActivate()
+            {
+                if (InSession)
+                    SweepActiveEnemies();
+            }
+
+            [HarmonyPatch(typeof(Health), nameof(Health.OnEnable))]
+            [HarmonyPostfix]
+            private static void OnHealthEnable(Health __instance)
+            {
+                if (!InSession || __instance == null || __instance.isPlayer || __instance.team != Health.Team.Team2)
+                    return;
+                try
+                {
+                    Register(__instance);
+                }
+                catch (Exception e)
+                {
+                    Plugin.Logger?.LogError($"[COOP] Registering an enemy on enable failed: {e}");
+                }
+            }
+
+            [HarmonyPatch(typeof(Health), nameof(Health.InitHP))]
+            [HarmonyPostfix]
+            private static void AfterInitHP(Health __instance)
+            {
+                if (!InSession || __instance == null || __instance.isPlayer || __instance.team != Health.Team.Team2)
+                    return;
+                try
+                {
+                    Register(__instance);
+                }
+                catch (Exception e)
+                {
+                    Plugin.Logger?.LogError($"[COOP] Registering an enemy on InitHP failed: {e}");
+                }
+            }
+
             [HarmonyPatch(typeof(Health), nameof(Health.SetTeam))]
             [HarmonyPostfix]
             private static void SetTeam(Health __instance, Health.Team teamTarget)
@@ -1049,7 +1367,7 @@ namespace COTLMP.Game
             [HarmonyPostfix]
             private static void SetHP(Health __instance)
             {
-                if (EnemyIds.Count != 0)
+                if (InSession && (EnemyIds.Count != 0 || (__instance != null && !__instance.isPlayer && __instance.team == Health.Team.Team2)))
                     OnHealthChanged(__instance);
             }
         }

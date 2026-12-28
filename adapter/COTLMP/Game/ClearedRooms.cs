@@ -80,11 +80,25 @@ namespace COTLMP.Game
 
         private static bool AnyEnemyLeft()
         {
-            foreach (Health Enemy in Health.team2)
+            var Team2 = Health.team2;
+            if (Team2 == null)
+                return false;
+            for (int i = 0; i < Team2.Count; i++)
             {
-                if (Enemy != null && Enemy.gameObject.activeInHierarchy && Enemy.HP > 0f && Enemy.GetComponent<UnitObject>() != null)
+                Health Enemy = Team2[i];
+                if (Enemy != null && !Enemy.isPlayer && Enemy.enabled && Enemy.gameObject.activeInHierarchy &&
+                    Enemy.HP > 0f && Enemy.totalHP > 0f &&
+                    Enemy.GetComponent<Projectile>() == null && Enemy.GetComponent<ProjectileGhost>() == null)
                     return true;
             }
+            return false;
+        }
+
+        private static bool HasPendingWaves()
+        {
+            var Rounds = EnemyRoundsBase.Instance;
+            if (Rounds != null && Rounds.gameObject.activeInHierarchy && !Rounds.Completed)
+                return true;
             return false;
         }
 
@@ -106,7 +120,7 @@ namespace COTLMP.Game
                     bool SceneBusy = LetterBox.IsPlaying || SceneEnds.Waiting || MMTools.MMTransition.IsPlaying;
                     bool Stuck = RoomRecoveryPolicy.CanRepair(CoopSync.InSession, Room != null && Room.Completed,
                                  Place != null, SceneBusy, IsBossRoom(Room)) &&
-                                 DoorsShut() && !AnyEnemyLeft();
+                                 DoorsShut() && !AnyEnemyLeft() && !HasPendingWaves();
                     if (!Stuck || Place != ShutPlace)
                     {
                         ShutSince = Stuck ? Time.time : -1f;
@@ -283,7 +297,7 @@ namespace COTLMP.Game
                 try
                 {
                     string Place = CoopSync.CurrentPlace();
-                    if (Place == null || !Place.Contains("#") || BiomeGenerator.Instance?.CurrentRoom?.Completed != true || !Cleared.Add(Place))
+                    if (!CombatRoomPolicy.IsCombatPlace(Place) || (!CombatRoomPolicy.IsStandaloneBossPlaceName(Place) && BiomeGenerator.Instance?.CurrentRoom?.Completed != true) || !Cleared.Add(Place))
                         return;
                     ++Sent;
                     int Run = CoopSync.CurrentRun;

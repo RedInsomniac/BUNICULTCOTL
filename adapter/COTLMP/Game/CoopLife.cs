@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Downed instead of dead while the partner fights on, and reviving each other
@@ -49,9 +49,25 @@ namespace COTLMP.Game
         /// <summary>
         /// The session is over: nothing of it is to steer the next one
         /// </summary>
+        private static int DeathEpoch;
+        private static Coroutine DeathRoutine;
+
+        private static void CancelPendingDeath()
+        {
+            ++DeathEpoch;
+            if (DeathRoutine != null && Plugin.MonoInstance != null)
+            {
+                try { Plugin.MonoInstance.StopCoroutine(DeathRoutine); }
+                catch { }
+            }
+            DeathRoutine = null;
+            Dying = false;
+        }
+
         internal static void ResetSession()
         {
             Partner = Life.Alive;
+            CancelPendingDeath();
             /*
              * A game over of the last session stays the game's; our state for the next one starts alive. Down stays down:
              * the loop ends that (nobody is left to get us up)
@@ -82,7 +98,7 @@ namespace COTLMP.Game
         /// </summary>
         private static bool PartnerFighting =>
             CoopSync.InSession && !IntroCoop.Apart && Partner == Life.Alive &&
-            RoomSync.PartnerLastPlace != null && RoomSync.PartnerLastPlace.Contains("#");
+            CombatRoomPolicy.IsCombatPlace(RoomSync.PartnerLastPlace);
 
         public static void Initialize()
         {
@@ -121,9 +137,9 @@ namespace COTLMP.Game
                     Plugin.Logger?.LogInfo($"[COOP] The partner is {Value}");
                     PlayerManager.SetPuppetsDown(Value == Life.Down);
 
-                    /* They fell for good while we were down: the run is over for both */
-                    if (Value == Life.Dead && Mine == Life.Down)
-                        StartDying();
+                    /* They fell for good while we were down in combat: the run is over for both */
+                    if (Value == Life.Dead && Mine == Life.Down && CombatRoomPolicy.IsCombatPlace(CoopSync.CurrentPlace(), CoopSync.IsStandaloneBossArena()))
+                        StartDying(CoopDeathReason.PartnerDownOrDead);
                     break;
                 }
 
@@ -145,6 +161,7 @@ namespace COTLMP.Game
                 return;
 
             Plugin.Logger?.LogInfo("[COOP] The partner got us up");
+            CancelPendingDeath();
             ++Revives;
             try
             {
@@ -160,28 +177,41 @@ namespace COTLMP.Game
             }
         }
 
-        private static void StartDying()
+        private static void StartDying(CoopDeathReason Reason)
         {
             if (Dying)
                 return;
+            int Epoch = ++DeathEpoch;
             Dying = true;
             DyingSince = Time.realtimeSinceStartup;
-            Plugin.MonoInstance.StartCoroutine(DieForReal());
+            CoopDeathAttempt Attempt = new(Epoch, Reason, CoopSync.CurrentPlace());
+            PlayerFarming StartPlayer = PlayerFarming.Instance;
+            DeathRoutine = Plugin.MonoInstance.StartCoroutine(DieForReal(Attempt, StartPlayer));
         }
 
-        private static IEnumerator DieForReal()
+        private static IEnumerator DieForReal(CoopDeathAttempt Attempt, PlayerFarming StartPlayer)
         {
             /* Let the knockout animation settle, the game refuses damage during custom animations */
             yield return new WaitForSeconds(1.2f);
 
             PlayerFarming Player = PlayerFarming.Instance;
-            if (Player == null || Player.health == null || Mine == Life.Dead)
+            bool HostAlone = Plugin.GlobalsInternal.IsServerCreator && (COTLMP.Ui.PauseMenuPatches.Server?.PlayerCount ?? 0) < 2;
+            bool ProceedFirst = Player != null && Player.health != null && Player == StartPlayer &&
+                CoopLifePolicy.ShouldProceedAfterFirstWait(
+                    Attempt, DeathEpoch, Mine == Life.Down, Player.IsKnockedOut,
+                    CoopSync.InSession, Partner == Life.Alive, HostAlone, PartnerOutOfTheRun, CoopSync.CurrentPlace());
+
+            if (!ProceedFirst)
             {
-                Dying = false;
+                if (CoopLifePolicy.ShouldClearDying(Attempt, DeathEpoch))
+                {
+                    Dying = false;
+                    DeathRoutine = null;
+                }
                 yield break;
             }
 
-            Plugin.Logger?.LogInfo("[COOP] Down for good (both down, or nobody left to get us up): the run ends");
+            Plugin.Logger?.LogInfo($"[COOP] Down for good ({Attempt.Reason}, epoch {Attempt.Epoch}): the run ends");
             ++ForcedDeaths;
             try
             {
@@ -200,20 +230,30 @@ namespace COTLMP.Game
             yield return new WaitForSeconds(0.5f);
 
             /* The hit didn't take (a revive's grace, an animation): go the game's own way to game over */
-            if (Mine != Life.Dead && Player != null && Player.playerController != null)
+            PlayerFarming CurrentPlayer = PlayerFarming.Instance;
+            bool HostAloneFallback = Plugin.GlobalsInternal.IsServerCreator && (COTLMP.Ui.PauseMenuPatches.Server?.PlayerCount ?? 0) < 2;
+            bool ProceedFallback = CurrentPlayer != null && CurrentPlayer.playerController != null && CurrentPlayer.health != null &&
+                CoopLifePolicy.ShouldProceedFallback(
+                    Attempt, DeathEpoch, Mine == Life.Dead, Mine == Life.Alive, true, CurrentPlayer == StartPlayer,
+                    CoopSync.InSession, Partner == Life.Alive, HostAloneFallback, PartnerOutOfTheRun, CoopSync.CurrentPlace());
+            if (ProceedFallback)
             {
-                Plugin.Logger?.LogInfo("[COOP] The last hit didn't take, ending the run the game's way");
+                Plugin.Logger?.LogInfo($"[COOP] The last hit didn't take (epoch {Attempt.Epoch}), ending the run the game's way");
                 try
                 {
-                    Player.health.HP = 0f;
-                    GameOnDie.Invoke(Player.playerController, new object[] { null, Player.transform.position, Player.health, Health.AttackTypes.Melee, Health.AttackFlags.ForceKill });
+                    CurrentPlayer.health.HP = 0f;
+                    GameOnDie.Invoke(CurrentPlayer.playerController, new object[] { null, CurrentPlayer.transform.position, CurrentPlayer.health, Health.AttackTypes.Melee, Health.AttackFlags.ForceKill });
                 }
                 catch (Exception e)
                 {
                     PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"Ending the run failed: {e}");
                 }
             }
-            Dying = false;
+            if (CoopLifePolicy.ShouldClearDying(Attempt, DeathEpoch))
+            {
+                Dying = false;
+                DeathRoutine = null;
+            }
         }
 
         /// <summary>
@@ -232,7 +272,7 @@ namespace COTLMP.Game
         /// scene loading, coming back to the host), not connecting again
         /// </summary>
         private static bool PartnerOutOfTheRun =>
-            CoopSync.InSession && RoomSync.PartnerPlace != null && !RoomSync.PartnerPlace.Contains("#") &&
+            CoopSync.InSession && RoomSync.PartnerPlace != null && !CombatRoomPolicy.IsCombatPlace(RoomSync.PartnerPlace) &&
             !COTLMP.Network.Reconnect.Active && !Rejoin.Going;
 
         private static IEnumerator Loop()
@@ -250,7 +290,7 @@ namespace COTLMP.Game
                         if (Mine == Life.Down && !Dying)
                         {
                             Plugin.Logger?.LogInfo("[COOP] The session ended while we were down: down for good");
-                            StartDying();
+                            StartDying(CoopDeathReason.SessionEnded);
                         }
                         Partner = Life.Alive;
                         AloneSince = -1f;
@@ -266,7 +306,7 @@ namespace COTLMP.Game
                         else if (Time.realtimeSinceStartup - AloneSince > AloneDownFor)
                         {
                             Plugin.Logger?.LogInfo($"[COOP] Down and the friend gone for {AloneDownFor:F0} s: down for good");
-                            StartDying();
+                            StartDying(CoopDeathReason.PartnerAbsent);
                         }
                     }
                     else
@@ -283,7 +323,7 @@ namespace COTLMP.Game
                         {
                             Plugin.Logger?.LogInfo($"[COOP] The partner left the dungeon {Time.realtimeSinceStartup - AwaySince:F0} s ago ({RoomSync.PartnerPlace}): the run ends for us");
                             AwaySince = -1f;
-                            StartDying();
+                            StartDying(CoopDeathReason.PartnerOutOfRun);
                         }
                     }
                     else
@@ -297,7 +337,7 @@ namespace COTLMP.Game
 
                     /* The partner is gone for good while we are down: we go too (again, if a try failed) */
                     if (Partner == Life.Dead && Mine == Life.Down && !Dying && Time.realtimeSinceStartup - DyingSince > 3f)
-                        StartDying();
+                        StartDying(CoopDeathReason.PartnerDownOrDead);
 
                     if (Time.realtimeSinceStartup >= NextAnnounce)
                     {

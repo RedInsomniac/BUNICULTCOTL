@@ -1,4 +1,4 @@
-﻿/*
+/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Trees, rocks and bushes in the cult: every hit shows on the other side as it lands
@@ -32,8 +32,8 @@ namespace COTLMP.Game
     [HarmonyPatch]
     internal static class CultResources
     {
-        /* Hits not sent yet, by structure */
-        private static readonly Dictionary<int, StructuresData> Pending = new();
+        /* Accumulated positive local hit deltas not sent yet, by structure */
+        private static readonly Dictionary<int, float> PendingDeltas = new();
 
         /* Our own replay of the other side's hits */
         private static bool Replaying;
@@ -48,24 +48,43 @@ namespace COTLMP.Game
             Plugin.MonoInstance.StartCoroutine(SendHits());
         }
 
-        private static void Hit(StructureBrain Brain)
+        private static void RecordDelta(StructureBrain Brain, float BeforeProgress)
         {
             if (Replaying || !Sharing || Brain?.Data == null || Brain.Data.Location != FollowerLocation.Base)
                 return;
-            Pending[Brain.Data.ID] = Brain.Data;
+            float Delta = Brain.Data.Progress - BeforeProgress;
+            if (Delta <= 0f)
+                return;
+            int Id = Brain.Data.ID;
+            PendingDeltas[Id] = (PendingDeltas.TryGetValue(Id, out float Existing) ? Existing : 0f) + Delta;
         }
 
         [HarmonyPatch(typeof(Structures_Tree), nameof(Structures_Tree.TreeHit))]
+        [HarmonyPrefix]
+        private static void ChopBefore(Structures_Tree __instance, out float __state) =>
+            __state = __instance?.Data?.Progress ?? 0f;
+
+        [HarmonyPatch(typeof(Structures_Tree), nameof(Structures_Tree.TreeHit))]
         [HarmonyPostfix]
-        private static void Chopped(Structures_Tree __instance) => Hit(__instance);
+        private static void Chopped(Structures_Tree __instance, float __state) => RecordDelta(__instance, __state);
+
+        [HarmonyPatch(typeof(Structures_BerryBush), nameof(Structures_BerryBush.PickBerries))]
+        [HarmonyPrefix]
+        private static void PickBefore(Structures_BerryBush __instance, out float __state) =>
+            __state = __instance?.Data?.Progress ?? 0f;
 
         [HarmonyPatch(typeof(Structures_BerryBush), nameof(Structures_BerryBush.PickBerries))]
         [HarmonyPostfix]
-        private static void Picked(Structures_BerryBush __instance) => Hit(__instance);
+        private static void Picked(Structures_BerryBush __instance, float __state) => RecordDelta(__instance, __state);
+
+        [HarmonyPatch(typeof(Structures_Rubble), nameof(Structures_Rubble.RemovalProgress), MethodType.Setter)]
+        [HarmonyPrefix]
+        private static void MineBefore(Structures_Rubble __instance, out float __state) =>
+            __state = __instance?.Data?.Progress ?? 0f;
 
         [HarmonyPatch(typeof(Structures_Rubble), nameof(Structures_Rubble.RemovalProgress), MethodType.Setter)]
         [HarmonyPostfix]
-        private static void Mined(Structures_Rubble __instance) => Hit(__instance);
+        private static void Mined(Structures_Rubble __instance, float __state) => RecordDelta(__instance, __state);
 
         private static IEnumerator SendHits()
         {
@@ -73,23 +92,23 @@ namespace COTLMP.Game
             while (true)
             {
                 yield return Wait;
-                if (Pending.Count == 0)
+                if (PendingDeltas.Count == 0)
                     continue;
                 if (!Sharing)
                 {
-                    Pending.Clear();
+                    PendingDeltas.Clear();
                     continue;
                 }
-                List<StructuresData> Hits = Pending.Values.ToList();
-                Pending.Clear();
+                List<KeyValuePair<int, float>> Hits = PendingDeltas.ToList();
+                PendingDeltas.Clear();
                 HitsSent += Hits.Count;
                 CoopSync.Send(CoopSync.Kind.CultHit, Writer =>
                 {
                     Writer.Write((ushort)Hits.Count);
-                    foreach (StructuresData Data in Hits)
+                    foreach (KeyValuePair<int, float> Entry in Hits)
                     {
-                        Writer.Write(Data.ID);
-                        Writer.Write(Data.Progress);
+                        Writer.Write(Entry.Key);
+                        Writer.Write(Entry.Value);
                     }
                 });
             }
@@ -101,18 +120,15 @@ namespace COTLMP.Game
             for (int Index = 0; Index < Count; Index++)
             {
                 int Id = Reader.ReadInt32();
-                float Progress = Reader.ReadSingle();
+                float Delta = Reader.ReadSingle();
                 if (Sharing && DataManager.Instance != null)
-                    Apply(Id, Progress);
+                    Apply(Id, Delta);
             }
         }
 
-        private static void Apply(int Id, float Progress)
+        private static void Apply(int Id, float Delta)
         {
-            if (!StructureBrain.TryFindBrainByID(Id, out StructureBrain Brain) || Brain?.Data == null)
-                return;
-            float Delta = Progress - Brain.Data.Progress;
-            if (Delta <= 0f)
+            if (Delta <= 0f || !StructureBrain.TryFindBrainByID(Id, out StructureBrain Brain) || Brain?.Data == null)
                 return;
             Replaying = true;
             /* The loot shows flying to the partner who hit it, see GhostLoot */
@@ -122,19 +138,24 @@ namespace COTLMP.Game
             {
                 switch (Brain)
                 {
-                    case Structures_Tree Tree:
+                    case Structures_Tree Tree when !Tree.TreeChopped:
                         Tree.TreeHit(Delta, dropLoot: Partner != null);
                         break;
-                    case Structures_BerryBush Bush:
+                    case Structures_BerryBush Bush when !Bush.BerryPicked:
                         Bush.PickBerries(Delta, dropLoot: Partner != null);
                         break;
-                    case Structures_Rubble Rock when Progress >= Rock.RemovalDurationInGameMinutes:
-                        Break(Rock);
+                    case Structures_Rubble Rock when !Rock.ProgressFinished:
+                    {
+                        float Next = Rock.RemovalProgress + Delta;
+                        if (Next >= Rock.RemovalDurationInGameMinutes)
+                            Break(Rock);
+                        else
+                        {
+                            Rock.RemovalProgress = Next;
+                            Rock.UpdateProgress();
+                        }
                         break;
-                    case Structures_Rubble Rock:
-                        Rock.RemovalProgress = Progress;
-                        Rock.UpdateProgress();
-                        break;
+                    }
                     default:
                         return;
                 }

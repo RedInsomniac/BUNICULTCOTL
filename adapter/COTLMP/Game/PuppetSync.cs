@@ -63,7 +63,7 @@ namespace COTLMP.Game
             public float At;
         }
 
-        private const float SendEvery = 0.1f;
+        private const float SendEvery = 0.05f;
         /* How long after a room change or load our own lamb counts as standing in it */
         private const float SettleTime = 0.35f;
         /* Without word from the partner for this long, their puppet goes */

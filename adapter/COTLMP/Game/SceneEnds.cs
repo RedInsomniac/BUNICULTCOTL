@@ -190,7 +190,7 @@ namespace COTLMP.Game
             if (CultRecruits.LocalScene || !CoopSync.InSession || !PartnerScene || IntroCoop.Apart || CoopLife.PartnerFallen || OurPlace == null || PartnerPlace != OurPlace)
                 return false;
             bool overlap = OurTalks.Overlaps(PartnerTalks);
-            bool matched = overlap || (OurPlace.Contains("#") && Mathf.Abs(PartnerSince - OurSince) < StartedTogether);
+            bool matched = overlap || (CombatRoomPolicy.IsCombatPlace(OurPlace) && Mathf.Abs(PartnerSince - OurSince) < StartedTogether);
             bool localMissionary = HasMissionary(OurTalks, OurPlace);
             bool partnerMissionary = HasMissionary(PartnerTalks, PartnerPlace);
             return RescueEncounterPolicy.MayFreezeScene(localMissionary, partnerMissionary, overlap, matched);

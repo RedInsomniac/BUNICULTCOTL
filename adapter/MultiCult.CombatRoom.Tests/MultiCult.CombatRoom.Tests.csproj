@@ -1,1 +1,12 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net472</TargetFramework><LangVersion>latest</LangVersion></PropertyGroup><ItemGroup><Compile Include="../COTLMP/Game/CombatRoomPolicy.cs" Link="CombatRoomPolicy.cs" /></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../COTLMP/Game/CombatRoomPolicy.cs" Link="CombatRoomPolicy.cs" />
+    <Compile Include="../COTLMP/Game/VersionGatePolicy.cs" Link="VersionGatePolicy.cs" />
+    <Compile Include="../COTLMP/Game/CoopLifePolicy.cs" Link="CoopLifePolicy.cs" />
+  </ItemGroup>
+</Project>

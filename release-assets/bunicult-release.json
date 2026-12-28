@@ -1,0 +1,59 @@
+{
+    "schema_version": 1,
+    "project": "BUNICULT",
+    "channel": "experimental",
+    "semver": "0.9.5-exp.3",
+    "build_id": "20261228-2518ca8",
+    "plugin_guid": "codebuni.cotl.multicult.dev",
+    "protocol_version": "legacy-v0.9.4+mcp2-shadow-v1",
+    "ffi_abi_version": 1,
+    "game_version": "1.5.26.1058",
+    "published_utc": "2026-12-28T13:56:22Z",
+    "archive_name": "BUNICULT-experimental-0.9.5-exp.3.zip",
+    "archive_sha256": "58A8700935822D5F83622E2ED3B91F623BE0F015F62606893840AD07B59199BC",
+    "archive_size_bytes": 647993,
+    "max_archive_bytes": 33554432,
+    "key_id": "bunicult-prod-2026-12",
+    "files": [
+        {
+            "path": "BepInEx/plugins/MultiCult/MultiCult.dll",
+            "size_bytes": 1005056,
+            "sha256": "6BC4C197AB43A4CE9E10C98C52DFD1E7AE1CB5F256B48E3880FBE527BBC76DF8"
+        },
+        {
+            "path": "BepInEx/plugins/MultiCult/MultiCult.Bridge.dll",
+            "size_bytes": 35840,
+            "sha256": "3B099B841DD27E0D79F78435A6EF0F99DD2C712FDA8AA1CB279EEFE47E9BB865"
+        },
+        {
+            "path": "BepInEx/plugins/MultiCult/COTLMPServer.dll",
+            "size_bytes": 33792,
+            "sha256": "E10BD648DA5ED4826110AAE7A958CE7D035EB7202C6EDACF4A78B5A594F66A90"
+        },
+        {
+            "path": "BepInEx/plugins/MultiCult/multicult_ffi.dll",
+            "size_bytes": 301568,
+            "sha256": "6F106FA1D3EF7417A2AAEDC0BA481E586B4966BD178303FA94E43B1CF0A3D2E5"
+        },
+        {
+            "path": "LICENSE",
+            "size_bytes": 1162,
+            "sha256": "A039E778AF212759B75AEF58CEC24E943A0EE60929135C158FB2EEA3F2E4C7E1"
+        },
+        {
+            "path": "CREDITS",
+            "size_bytes": 172,
+            "sha256": "70A434B75ACA10598D2C32FD4C9C566BA749CDF538AF2C36D286E41E1D06AC2E"
+        },
+        {
+            "path": "licenses/BepInEx-LGPL-2.1.txt",
+            "size_bytes": 25338,
+            "sha256": "F2CECA48AF033D8ADF337A8F9453E633CFAD10A1F8C9FEC2E5AE55A2D8FFE952"
+        },
+        {
+            "path": "licenses/COTL_API-MIT.txt",
+            "size_bytes": 1054,
+            "sha256": "8BA09DD7DF6186AF43EB3DE1A732D1219921A002A57E9C8328714BFE138AAABE"
+        }
+    ]
+}

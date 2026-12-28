@@ -1,0 +1,30 @@
+name: Publish BUNICULT 0.9.5-exp.3
+on:
+  push:
+    branches:
+      - 'release-publish/v0.9.5-exp.3'
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'RedInsomniac/BUNICULTCOTL'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact signed artifacts
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum --check <<'EOF'
+          58a8700935822d5f83622e2ed3b91f623be0f015f62606893840ad07b59199bc  BUNICULT-experimental-0.9.5-exp.3.zip
+          75fa05a609d2021ce1f845eb139f42a013253a9f68312b5aa4fc3298c200d705  bunicult-release.json
+          cc70f7c15dff95d3597fb28317b5419f1a686c3ea53a74a7eb24923c99e8f297  bunicult-release.json.sig
+          EOF
+      - name: Publish experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create v0.9.5-exp.3 release-assets/BUNICULT-experimental-0.9.5-exp.3.zip release-assets/bunicult-release.json release-assets/bunicult-release.json.sig --repo RedInsomniac/BUNICULTCOTL --target 2e48028ae1ea1f6381bee4ffa287b87b3056de51 --prerelease --latest=false --title 'BUNICULT 0.9.5-exp.3 (Experimental)' --notes 'Experimental integrated cult offering, room readiness, dungeon navigation, follower recruitment and world travel fixes. 202 offline regression checks passed; paired gameplay is not yet verified. Simultaneous enemy damage may still lose a hit. Use the existing Update and Play shortcut; no new installer.'

@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280">
+  <defs>
+    <!-- Bone-white vertical gradient -->
+    <linearGradient id="boneGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFDF8"/>
+      <stop offset="58%" stop-color="#F2E7D8"/>
+      <stop offset="100%" stop-color="#D4C2AE"/>
+    </linearGradient>
+    <!-- Blood-crimson to muted-rose accent gradient -->
+    <linearGradient id="crimsonGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#DF5A6A"/>
+      <stop offset="48%" stop-color="#B91C2E"/>
+      <stop offset="100%" stop-color="#6B0C18"/>
+    </linearGradient>
+    <!-- Subtle shadow for crisp legibility over dark or mid-tone menu art -->
+    <filter id="dropShadow" x="-8%" y="-15%" width="116%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="4.5" flood-color="#090406" flood-opacity="0.88"/>
+    </filter>
+  </defs>
+
+  <!-- Subtle occult crimson diamond-filigree underline + flanking daggers -->
+  <g filter="url(#dropShadow)">
+    <path d="M 118 242 L 495 236 L 600 250 L 705 236 L 1082 242 L 705 246 L 600 264 L 495 246 Z"
+          fill="url(#crimsonGrad)" stroke="#140B0E" stroke-width="4" stroke-linejoin="miter"/>
+    <polygon points="600,224 614,244 600,264 586,244" fill="#F4ECE1" stroke="#140B0E" stroke-width="3.5"/>
+    <polygon points="600,232 607,244 600,256 593,244" fill="#B91C2E"/>
+    <!-- Flanking small star-diamonds -->
+    <polygon points="88,242 102,235 114,242 102,249" fill="#D96B78" stroke="#140B0E" stroke-width="2.5"/>
+    <polygon points="1112,242 1098,235 1086,242 1098,249" fill="#D96B78" stroke="#140B0E" stroke-width="2.5"/>
+  </g>
+
+  <!-- Subtle gothic bunny-ear crown flourish centered above U-N-I-C (clean, legible silhouette) -->
+  <g filter="url(#dropShadow)">
+    <!-- Left ear (sharp gothic leaf/blade curve) -->
+    <path d="M 588 68 C 574 44, 558 18, 540 12 C 542 36, 554 58, 574 74 Z"
+          fill="url(#boneGrad)" stroke="#140B0E" stroke-width="5" stroke-linejoin="miter"/>
+    <path d="M 582 64 C 570 46, 558 28, 549 23 C 553 40, 562 54, 575 66 Z"
+          fill="url(#crimsonGrad)"/>
+    <!-- Right ear (slightly cocked for character) -->
+    <path d="M 612 68 C 626 44, 646 18, 666 15 C 660 39, 646 58, 626 74 Z"
+          fill="url(#boneGrad)" stroke="#140B0E" stroke-width="5" stroke-linejoin="miter"/>
+    <path d="M 618 64 C 630 46, 644 29, 655 25 C 650 41, 639 55, 625 66 Z"
+          fill="url(#crimsonGrad)"/>
+    <!-- Center crimson sigil jewel -->
+    <polygon points="600,52 611,68 600,82 589,68" fill="url(#crimsonGrad)" stroke="#140B0E" stroke-width="3.5"/>
+    <circle cx="600" cy="67" r="3" fill="#FFFDF8"/>
+  </g>
+
+  <!-- Hand-cut gothic/occult uppercase lettering: B U N I C U L T -->
+  <!-- Shared style: heavy obsidian outer stroke, bone-white chiseled body, crimson inner notches -->
+  <g filter="url(#dropShadow)" stroke="#140B0E" stroke-width="8" stroke-linejoin="miter" stroke-miterlimit="4">
+
+    <!-- B (x: 82..202, y: 82..218) -->
+    <path d="M 88 84 L 166 84 L 194 106 L 194 134 L 176 148 L 198 164 L 198 196 L 168 218 L 88 218 L 96 202 L 96 100 Z
+             M 128 108 L 128 136 L 158 136 L 164 128 L 164 116 L 156 108 Z
+             M 128 160 L 128 194 L 160 194 L 168 184 L 168 170 L 160 160 Z"
+          fill="url(#boneGrad)" fill-rule="evenodd"/>
+    <!-- Crimson chisel accent on B -->
+    <polygon points="88,84 106,84 106,218 88,218 96,202 96,100" fill="url(#crimsonGrad)" stroke="none"/>
+
+    <!-- U (x: 218..340) -->
+    <path d="M 222 84 L 260 84 L 254 98 L 254 176 L 268 190 L 292 190 L 306 176 L 306 98 L 300 84 L 338 84 L 338 186 L 306 218 L 254 218 L 222 186 Z"
+          fill="url(#boneGrad)"/>
+    <polygon points="258,208 302,208 294,218 266,218" fill="url(#crimsonGrad)" stroke="none"/>
+
+    <!-- N (x: 362..486) -->
+    <path d="M 364 84 L 402 84 L 452 162 L 452 98 L 444 84 L 484 84 L 484 218 L 448 218 L 396 138 L 396 204 L 404 218 L 364 218 Z"
+          fill="url(#boneGrad)"/>
+    <polygon points="396,112 452,196 452,212 396,128" fill="url(#crimsonGrad)" stroke="none" opacity="0.85"/>
+
+    <!-- I (x: 508..568, crowned dagger pillar) -->
+    <path d="M 510 84 L 566 84 L 556 102 L 556 200 L 566 218 L 510 218 L 520 200 L 520 102 Z"
+          fill="url(#boneGrad)"/>
+    <polygon points="538,94 545,151 538,208 531,151" fill="url(#crimsonGrad)" stroke="none"/>
+
+    <!-- C (x: 590..710, sharp horned crescent) -->
+    <path d="M 704 92 L 690 124 L 664 112 L 638 112 L 622 128 L 622 174 L 638 190 L 666 190 L 692 178 L 706 208 L 670 218 L 622 218 L 590 186 L 590 116 L 622 84 L 672 84 Z"
+          fill="url(#boneGrad)"/>
+    <polygon points="598,122 612,122 612,180 598,180" fill="url(#crimsonGrad)" stroke="none"/>
+
+    <!-- U (x: 726..848) -->
+    <path d="M 730 84 L 768 84 L 762 98 L 762 176 L 776 190 L 800 190 L 814 176 L 814 98 L 808 84 L 846 84 L 846 186 L 814 218 L 762 218 L 730 186 Z"
+          fill="url(#boneGrad)"/>
+    <polygon points="766,208 810,208 802,218 774,218" fill="url(#crimsonGrad)" stroke="none"/>
+
+    <!-- L (x: 870..978) -->
+    <path d="M 872 84 L 916 84 L 908 100 L 908 188 L 954 188 L 976 174 L 968 218 L 872 218 L 880 202 L 880 100 Z"
+          fill="url(#boneGrad)"/>
+    <polygon points="880,196 962,196 958,210 880,210" fill="url(#crimsonGrad)" stroke="none"/>
+
+    <!-- T (x: 984..1118, wide flared gothic crossbar) -->
+    <path d="M 984 84 L 1118 84 L 1108 118 L 1074 112 L 1070 112 L 1070 202 L 1080 218 L 1022 218 L 1032 202 L 1032 112 L 1028 112 L 994 118 Z"
+          fill="url(#boneGrad)"/>
+    <polygon points="996,90 1106,90 1102,102 1000,102" fill="url(#crimsonGrad)" stroke="none"/>
+
+  </g>
+</svg>

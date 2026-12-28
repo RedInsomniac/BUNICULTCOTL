@@ -1,0 +1,8 @@
+[package]
+name = "multicult-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Checked little-endian wire protocol (MCP2) and legacy 0x173495 frame decoder for MultiCult"
+
+[dependencies]

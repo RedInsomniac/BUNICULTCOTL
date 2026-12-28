@@ -1,0 +1,21 @@
+# Build outputs & caches
+/target/
+**/bin/
+**/obj/
+/artifacts/
+/.rust-local/
+
+# Logs, saves, private/game data (never commit)
+*.log
+*.sav
+*.mp
+*.dll
+*.pdb
+*.exe
+*.zip
+steam_appid.txt
+BepInEx/
+.vs/
+.idea/
+*.user
+*.suo

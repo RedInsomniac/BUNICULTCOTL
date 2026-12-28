@@ -1,0 +1,13 @@
+[package]
+name = "multicult-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Narrow C ABI cdylib bridge between Unity C# adapter and multicult-core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+multicult-core = { path = "../multicult-core" }
+multicult-protocol = { path = "../multicult-protocol" }

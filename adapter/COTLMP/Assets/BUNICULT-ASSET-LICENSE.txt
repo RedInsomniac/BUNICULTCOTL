@@ -1,0 +1,12 @@
+﻿BUNICULT Wordmark Asset Provenance & License
+============================================
+Files:
+- adapter/COTLMP/Assets/bunicult.svg (1200x280 original vector source)
+- adapter/COTLMP/Assets/bunicult.png (1200x280 RGBA transparent PNG export)
+
+License: MIT (https://spdx.org/licenses/MIT)
+Copyright (c) 2026 MultiCult / BUNICULT contributors
+
+Provenance:
+- 100% original hand-plotted SVG vector paths created specifically for MultiCult / BUNICULT.
+- Zero copied commercial fonts, zero extracted Cult of the Lamb game assets, zero replacement of the native game logo.

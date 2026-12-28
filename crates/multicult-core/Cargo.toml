@@ -1,0 +1,9 @@
+[package]
+name = "multicult-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure deterministic multiplayer authority, ordering, and reconciliation state machine for MultiCult"
+
+[dependencies]
+multicult-protocol = { path = "../multicult-protocol" }

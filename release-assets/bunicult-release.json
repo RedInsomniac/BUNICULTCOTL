@@ -1,0 +1,59 @@
+{
+    "schema_version":  1,
+    "project":  "BUNICULT",
+    "channel":  "experimental",
+    "semver":  "0.9.5-exp.1",
+    "build_id":  "20261227-5c5acec",
+    "plugin_guid":  "codebuni.cotl.multicult.dev",
+    "protocol_version":  "legacy-v0.9.4+mcp2-shadow-v1",
+    "ffi_abi_version":  1,
+    "game_version": "1.5.26.1058",
+    "published_utc":  "2026-12-28T01:35:32Z",
+    "archive_name":  "BUNICULT-experimental-0.9.5-exp.1.zip",
+    "archive_sha256":  "4588D22AFC6BE276803CAE6BBE13D9A91FD2FF015DBCE6E392B9CEBBC56ED456",
+    "archive_size_bytes":  629155,
+    "max_archive_bytes":  33554432,
+    "key_id":  "bunicult-prod-2026-12",
+    "files":  [
+                  {
+                      "path":  "BepInEx/plugins/MultiCult/MultiCult.dll",
+                      "size_bytes":  973824,
+                      "sha256":  "7FC1B60271334680DCE6C090A9A06F2C82898D43C0A8F5A16E3425B28B4B8102"
+                  },
+                  {
+                      "path":  "BepInEx/plugins/MultiCult/MultiCult.Bridge.dll",
+                      "size_bytes":  24576,
+                      "sha256":  "49DF7D4A00704648445F6B83F6B95CB6CB2D68EC0235A7F3F18A65E7E0E7F93D"
+                  },
+                  {
+                      "path":  "BepInEx/plugins/MultiCult/COTLMPServer.dll",
+                      "size_bytes":  33792,
+                      "sha256":  "16A71749165285E5D9A7432504875445547A6CE2D54D54F456C9467E4D088645"
+                  },
+                  {
+                      "path":  "BepInEx/plugins/MultiCult/multicult_ffi.dll",
+                      "size_bytes":  307200,
+                      "sha256":  "36FB2F874AC4296915B6123627DFE1883BF106DD1F5BBC92BC3AA3462B5B63A1"
+                  },
+                  {
+                      "path":  "LICENSE",
+                      "size_bytes":  1162,
+                      "sha256":  "A039E778AF212759B75AEF58CEC24E943A0EE60929135C158FB2EEA3F2E4C7E1"
+                  },
+                  {
+                      "path":  "CREDITS",
+                      "size_bytes":  172,
+                      "sha256":  "70A434B75ACA10598D2C32FD4C9C566BA749CDF538AF2C36D286E41E1D06AC2E"
+                  },
+                  {
+                      "path":  "licenses/BepInEx-LGPL-2.1.txt",
+                      "size_bytes":  25338,
+                      "sha256":  "F2CECA48AF033D8ADF337A8F9453E633CFAD10A1F8C9FEC2E5AE55A2D8FFE952"
+                  },
+                  {
+                      "path":  "licenses/COTL_API-MIT.txt",
+                      "size_bytes":  1054,
+                      "sha256":  "8BA09DD7DF6186AF43EB3DE1A732D1219921A002A57E9C8328714BFE138AAABE"
+                  }
+              ]
+}

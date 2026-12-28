@@ -459,6 +459,72 @@ mod imp {
             body,
         })
     }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+    const BIF_NONEWFOLDERBUTTON: u32 = 0x0000_0200;
+
+    #[repr(C)]
+    struct BROWSEINFOW {
+        hwnd_owner: *mut c_void,
+        pidl_root: *const c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: *const c_void,
+        l_param: isize,
+        i_image: i32,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    }
+
+    pub fn browse_for_folder(title: &str) -> Option<PathBuf> {
+        let title_w = to_wide(title);
+        let mut display_buf = [0u16; 260];
+        let mut path_buf = [0u16; 1024];
+        let hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let com_inited = hr >= 0;
+        let mut bi = BROWSEINFOW {
+            hwnd_owner: ptr::null_mut(),
+            pidl_root: ptr::null(),
+            psz_display_name: display_buf.as_mut_ptr(),
+            lpsz_title: title_w.as_ptr(),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON,
+            lpfn: ptr::null(),
+            l_param: 0,
+            i_image: 0,
+        };
+        let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+        let result = if !pidl.is_null() {
+            let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+            unsafe { CoTaskMemFree(pidl) };
+            if ok != 0 {
+                let nul = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                let p = String::from_utf16_lossy(&path_buf[..nul]);
+                if p.is_empty() { None } else { Some(PathBuf::from(p)) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if com_inited {
+            unsafe { CoUninitialize() };
+        }
+        result
+    }
 }
 
 #[cfg(not(windows))]
@@ -483,9 +549,12 @@ mod imp {
             "WinHTTP client is only available on Windows",
         ))
     }
+
+    pub fn browse_for_folder(_title: &str) -> Option<PathBuf> {
+        None
+    }
 }
 
-/// Never logs or prints the token.
 pub fn is_process_running(exe_name_ci: &str) -> Result<bool> {
     imp::is_process_running(exe_name_ci)
 }
@@ -500,4 +569,8 @@ pub fn http_get_no_redirect(
     max_bytes: usize,
 ) -> Result<HttpResponse> {
     imp::http_get_no_redirect(url, headers, max_bytes)
+}
+
+pub fn browse_for_folder(title: &str) -> Option<PathBuf> {
+    imp::browse_for_folder(title)
 }

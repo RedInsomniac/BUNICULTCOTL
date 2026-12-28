@@ -8,6 +8,7 @@ use bunicult_updater::manifest::{parse_and_verify_manifest, KeyStore, APPROVED_G
 use bunicult_updater::steam::{
     discover_from_roots, discover_system_installs, resolve_single_install, DiscoveryReport,
 };
+use bunicult_updater::win_platform::browse_for_folder;
 use bunicult_updater::{Result, UpdaterError};
 use std::env;
 use std::fs;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 fn print_banner() {
     println!("========================================================");
-    println!("  BUNICULT Updater (MC-010) - Standalone Windows x64");
+    println!("  BUNICULT Updater (MC-011) - Automatic Windows x64");
     println!("  Public Signed Release Channel ({APPROVED_GITHUB_REPO})");
     println!("  MIT License - preserves XDinka/COTLMP attribution");
     println!("========================================================");
@@ -26,15 +27,16 @@ fn print_usage() {
     print_banner();
     println!("Usage: BUNICULTUpdater.exe [COMMAND] [OPTIONS]");
     println!();
-    println!("Run with no arguments for the interactive menu.");
+    println!("Run with no arguments (or double-click) for automatic zero-path update mode.");
     println!();
     println!("Commands:");
-    println!("  discover   Discover Cult of the Lamb Steam installations");
-    println!("  status     Show installed BUNICULT / legacy mod state");
-    println!("  check      Check a local signed manifest or GitHub release against installed state");
-    println!("  install    Install or update from a verified local bundle or GitHub release (requires --yes in CLI)");
-    println!("  verify     Re-hash every installed BUNICULT file against installed-build.json");
-    println!("  rollback   Restore the latest (or specified --backup-dir) backup (requires --yes in CLI)");
+    println!("  discover     Discover Cult of the Lamb Steam installations");
+    println!("  status       Show installed BUNICULT / legacy mod state");
+    println!("  check        Check a local signed manifest or GitHub release against installed state");
+    println!("  install      Install or update from a verified local bundle or GitHub release (requires --yes in CLI)");
+    println!("  verify       Re-hash every installed BUNICULT file against installed-build.json");
+    println!("  rollback     Restore the latest (or specified --backup-dir) backup (requires --yes in CLI)");
+    println!("  interactive  Run the automatic zero-path interactive flow explicitly");
     println!();
     println!("Common options:");
     println!("  --game-dir <path>            Explicit Cult of the Lamb directory");
@@ -55,7 +57,7 @@ fn print_usage() {
     println!("  --simulate-swap-fault        L0 test hook: trigger mid-swap fault to verify auto-rollback");
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CliOpts {
     game_dir: Option<PathBuf>,
     steam_roots: Vec<PathBuf>,
@@ -76,11 +78,15 @@ struct CliOpts {
     sub_action: Option<String>,
 }
 
-fn parse_opts(args: &[String]) -> Result<CliOpts> {
-    let mut opts = CliOpts {
+fn default_opts() -> CliOpts {
+    CliOpts {
         channel: "experimental".to_string(),
         ..Default::default()
-    };
+    }
+}
+
+fn parse_opts(args: &[String]) -> Result<CliOpts> {
+    let mut opts = default_opts();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -184,12 +190,13 @@ fn resolve_local_paths(opts: &CliOpts) -> Result<(PathBuf, PathBuf, Option<PathB
     let manifest_path = opts.manifest.clone().ok_or_else(|| {
         UpdaterError::new(
             "ERR_ARGS",
-            "Specify --manifest <path> for local bundle mode or --github for private GitHub Releases",
+            "Specify --manifest <path> for local bundle mode or --github for public GitHub Releases",
         )
     })?;
-    let sig_path = opts.sig.clone().unwrap_or_else(|| {
-        PathBuf::from(format!("{}.sig", manifest_path.display()))
-    });
+    let sig_path = opts
+        .sig
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("{}.sig", manifest_path.display())));
     Ok((manifest_path, sig_path, opts.archive.clone()))
 }
 
@@ -240,9 +247,8 @@ fn cmd_check(opts: &CliOpts) -> Result<()> {
         fetched.verified
     } else {
         let (m_path, s_path, _) = resolve_local_paths(opts)?;
-        let m_bytes = fs::read(&m_path).map_err(|e| {
-            UpdaterError::new("ERR_IO", format!("Failed reading manifest: {e}"))
-        })?;
+        let m_bytes = fs::read(&m_path)
+            .map_err(|e| UpdaterError::new("ERR_IO", format!("Failed reading manifest: {e}")))?;
         let s_bytes = fs::read(&s_path).map_err(|e| {
             UpdaterError::new("ERR_SIG_MISSING", format!("Failed reading signature: {e}"))
         })?;
@@ -291,7 +297,7 @@ fn cmd_install(opts: &CliOpts) -> Result<()> {
     if !opts.yes {
         return Err(UpdaterError::new(
             "ERR_CONFIRMATION_REQUIRED",
-            "User authorization required: pass --yes in CLI mode or use the interactive menu.",
+            "User authorization required: pass --yes in CLI mode or use the interactive updater.",
         ));
     }
     let report = run_discovery(opts);
@@ -320,7 +326,6 @@ fn cmd_install(opts: &CliOpts) -> Result<()> {
         let a_path = match a_opt {
             Some(p) => p,
             None => {
-                // Read archive_name from manifest sibling dir.
                 let m_bytes = fs::read(&m_path).map_err(|e| {
                     UpdaterError::new("ERR_IO", format!("Failed reading manifest: {e}"))
                 })?;
@@ -400,45 +405,335 @@ fn cmd_rollback(opts: &CliOpts) -> Result<()> {
     Ok(())
 }
 
-fn prompt_line(prompt: &str) -> String {
+/// Returns `None` on EOF so scripted/piped runs never spin forever.
+fn prompt_line(prompt: &str) -> Option<String> {
     print!("{prompt}");
     io::stdout().flush().ok();
     let mut s = String::new();
-    let _ = io::stdin().read_line(&mut s);
-    s.trim().to_string()
+    match io::stdin().read_line(&mut s) {
+        Ok(0) => None,
+        Ok(_) => Some(s.trim().to_string()),
+        Err(_) => None,
+    }
 }
 
-fn run_interactive_menu() -> Result<()> {
-    print_banner();
-    let report = discover_system_installs();
-    for skip in &report.skipped_roots {
-        println!("[INFO] {skip}");
+fn is_affirmative(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Auto-discovers Cult of the Lamb via Steam without requiring any path typing on a normal install.
+/// - 1 valid install: auto-selected immediately (zero typing).
+/// - >1 valid installs: numbered selection only.
+/// - 0 valid installs: offers Retry auto-discovery, Windows folder picker, or manual path fallback.
+fn auto_select_game_dir(opts: &CliOpts) -> Option<PathBuf> {
+    if let Some(explicit) = &opts.game_dir {
+        println!("Using game folder: {}", explicit.display());
+        return Some(explicit.clone());
     }
 
-    let mut selected_dir: Option<PathBuf> = match report.installs.len() {
-        0 => {
-            println!("No Cult of the Lamb installation auto-detected.");
-            None
+    loop {
+        println!("Scanning Steam libraries for Cult of the Lamb...");
+        let report = run_discovery(opts);
+        for skip in &report.skipped_roots {
+            println!("[INFO] {skip}");
         }
-        1 => {
-            println!("Detected installation: {}", report.installs[0].display());
-            Some(report.installs[0].clone())
-        }
-        _ => {
-            println!("Multiple Cult of the Lamb installations detected. Please choose:");
-            for (i, p) in report.installs.iter().enumerate() {
-                println!("  [{}] {}", i + 1, p.display());
+
+        match report.installs.len() {
+            1 => {
+                let picked = report.installs[0].clone();
+                println!("AUTO_SELECTED_INSTALL: {}", picked.display());
+                return Some(picked);
             }
-            let choice = prompt_line("Enter number (or blank to set manually later): ");
-            choice
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| report.installs.get(n.saturating_sub(1)).cloned())
+            n if n > 1 => {
+                println!("Found {n} Cult of the Lamb installations. Choose one:");
+                for (i, p) in report.installs.iter().enumerate() {
+                    println!("  [{}] {}", i + 1, p.display());
+                }
+                loop {
+                    let Some(choice) = prompt_line(&format!(
+                        "Enter number [1-{n}] (or [Q] Quit): "
+                    )) else {
+                        return None;
+                    };
+                    if choice.eq_ignore_ascii_case("q") || choice.eq_ignore_ascii_case("0") {
+                        return None;
+                    }
+                    if let Ok(idx) = choice.parse::<usize>() {
+                        if let Some(p) = report.installs.get(idx.saturating_sub(1)) {
+                            println!("SELECTED_INSTALL: {}", p.display());
+                            return Some(p.clone());
+                        }
+                    }
+                    println!("Please enter a number between 1 and {n}, or Q to quit.");
+                }
+            }
+            _ => {
+                println!("NO_GAME_FOUND: Could not auto-detect a Cult of the Lamb Steam folder.");
+                println!("  [R] Retry Steam auto-discovery");
+                println!("  [B] Browse for folder (Windows folder picker)");
+                println!("  [M] Enter folder path manually");
+                println!("  [Q] Quit");
+                let Some(sel) = prompt_line("Choose [R/B/M/Q]: ") else {
+                    return None;
+                };
+                match sel.to_ascii_lowercase().as_str() {
+                    "r" => continue,
+                    "b" => {
+                        if let Some(picked) =
+                            browse_for_folder("Select your Cult of the Lamb game folder")
+                        {
+                            println!("BROWSED_INSTALL: {}", picked.display());
+                            return Some(picked);
+                        }
+                        println!("Folder picker canceled or unavailable.");
+                    }
+                    "m" => {
+                        let Some(p) = prompt_line("Enter Cult of the Lamb folder path: ") else {
+                            return None;
+                        };
+                        if !p.is_empty() {
+                            return Some(PathBuf::from(p));
+                        }
+                    }
+                    "q" | "" => return None,
+                    _ => println!("Unknown choice."),
+                }
+            }
         }
+    }
+}
+
+/// MC-011 double-click / zero-argument default automatic flow.
+fn run_automatic_interactive(base_opts: &CliOpts) -> Result<()> {
+    print_banner();
+    let Some(selected_dir) = auto_select_game_dir(base_opts) else {
+        println!("CANCELED: No game folder selected. No changes were made.");
+        return Ok(());
     };
 
-    let mut channel = "experimental".to_string();
+    let channel = if base_opts.channel.is_empty() {
+        "experimental".to_string()
+    } else {
+        base_opts.channel.clone()
+    };
 
+    let ks = build_key_store(base_opts)?;
+    let cfg = make_github_cfg(base_opts);
+
+    loop {
+        println!();
+        println!("Checking signed public release on channel '{channel}'...");
+        let installed = match inspect_installed(&selected_dir) {
+            Ok(st) => st,
+            Err(e) => {
+                println!("ERROR {e}");
+                println!("No changes were made.");
+                match prompt_line("[R] Retry  /  [A] Advanced menu  /  [Enter] Exit: ")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "r" => continue,
+                    "a" => return run_advanced_menu(base_opts, Some(selected_dir), channel),
+                    _ => return Ok(()),
+                }
+            }
+        };
+
+        let tmp_dir = env::temp_dir().join(format!("bunicult-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let fetched = match fetch_and_verify_release_bundle(&cfg, &channel, &ks, &tmp_dir) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                println!("CHECK_FAILED: {e}");
+                println!("No files were modified. Check your internet connection or try again.");
+                match prompt_line("[R] Retry  /  [A] Advanced menu  /  [Enter] Exit: ")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "r" => continue,
+                    "a" => return run_advanced_menu(base_opts, Some(selected_dir), channel),
+                    _ => return Ok(()),
+                }
+            }
+        };
+
+        println!();
+        println!("--------------------------------------------------------");
+        print_installed_state(&selected_dir, &installed);
+        if fetched.verified.used_test_fixture_key {
+            println!("[WARNING] Verified with opt-in TEST-FIXTURE-KEY (offline L0 fixture only).");
+        }
+        println!(
+            "Available      : {} {} (build_id={}, channel={}, key_id={})",
+            fetched.verified.manifest.project,
+            fetched.verified.manifest.semver,
+            fetched.verified.manifest.build_id,
+            fetched.verified.manifest.channel,
+            fetched.verified.manifest.key_id
+        );
+        println!("--------------------------------------------------------");
+
+        let status = match check_update_status(&installed, &fetched.verified) {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                println!("CHECK_FAILED: {e}");
+                println!("No files were modified.");
+                return Ok(());
+            }
+        };
+
+        match status {
+            UpdateStatus::AlreadyCurrent { build_id } => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                println!("ALREADY_CURRENT: BUNICULT is already up to date ({build_id}). No changes needed.");
+                match prompt_line("[A] Advanced menu  /  [Enter] Exit: ")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "a" => return run_advanced_menu(base_opts, Some(selected_dir), channel),
+                    _ => return Ok(()),
+                }
+            }
+            UpdateStatus::DowngradeBlocked {
+                installed_semver,
+                candidate_semver,
+                ..
+            } => {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                println!("DOWNGRADE_BLOCKED: Installed {installed_semver} is newer than remote {candidate_semver}.");
+                println!("Use Advanced menu -> Rollback if you want to restore a local backup.");
+                match prompt_line("[A] Advanced menu  /  [Enter] Exit: ")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "a" => return run_advanced_menu(base_opts, Some(selected_dir), channel),
+                    _ => return Ok(()),
+                }
+            }
+            UpdateStatus::FreshInstall
+            | UpdateStatus::LegacyUpgradeFromH
+            | UpdateStatus::UpgradeAvailable { .. } => {
+                match &status {
+                    UpdateStatus::FreshInstall => println!("Action         : FRESH_INSTALL"),
+                    UpdateStatus::LegacyUpgradeFromH => {
+                        println!("Action         : UPGRADE_FROM_LEGACY_H")
+                    }
+                    UpdateStatus::UpgradeAvailable {
+                        from_build_id,
+                        to_build_id,
+                    } => println!(
+                        "Action         : UPGRADE_AVAILABLE ({from_build_id} -> {to_build_id})"
+                    ),
+                    _ => {}
+                }
+
+                let answer = prompt_line(
+                    "Install / Update BUNICULT now? (close Cult of the Lamb first) [Y] Yes / [N] No / [A] Advanced: ",
+                );
+                let ans = answer.unwrap_or_default();
+                if ans.eq_ignore_ascii_case("a") {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return run_advanced_menu(base_opts, Some(selected_dir), channel);
+                }
+                if !is_affirmative(&ans) {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    println!("CANCELED: No changes were made.");
+                    return Ok(());
+                }
+
+                // Closed-game check with clean retry loop before any write.
+                loop {
+                    match ensure_game_closed(base_opts.simulate_game_running) {
+                        Ok(()) => break,
+                        Err(e) => {
+                            println!("ERROR {e}");
+                            println!("Close Cult of the Lamb completely before installing. No files were modified.");
+                            let retry = prompt_line("[R] Retry after closing game  /  [N] Cancel: ")
+                                .unwrap_or_default();
+                            if retry.eq_ignore_ascii_case("r") {
+                                continue;
+                            }
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                            println!("CANCELED: Game is still running; no changes were made.");
+                            return Ok(());
+                        }
+                    }
+                }
+
+                let install_opts = InstallOptions {
+                    expected_channel: channel.clone(),
+                    allow_reinstall_same_build: base_opts.force,
+                    simulate_game_running: base_opts.simulate_game_running,
+                    simulate_swap_fault: base_opts.simulate_swap_fault,
+                };
+
+                let res = install_from_local_bundle(
+                    &selected_dir,
+                    &fetched.manifest_path,
+                    &fetched.sig_path,
+                    &fetched.archive_path,
+                    &ks,
+                    &install_opts,
+                );
+                let _ = fs::remove_dir_all(&tmp_dir);
+
+                match res {
+                    Ok(ok_res) => {
+                        println!(
+                            "INSTALL_OK: {} {} (build_id={}, channel={})",
+                            ok_res.installed.project,
+                            ok_res.installed.semver,
+                            ok_res.installed.build_id,
+                            ok_res.installed.channel
+                        );
+                        if let Some(b) = ok_res.backup_dir {
+                            println!("Backup saved   : {}", b.display());
+                        }
+                        match verify_installed(&selected_dir) {
+                            Ok(vrec) => {
+                                println!(
+                                    "VERIFY_OK: {} {} (build_id={}, channel={}, files={})",
+                                    vrec.project,
+                                    vrec.semver,
+                                    vrec.build_id,
+                                    vrec.channel,
+                                    vrec.files.len()
+                                );
+                            }
+                            Err(ve) => {
+                                println!("VERIFY_FAILED: {ve}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!("INSTALL_FAILED: {e}");
+                    }
+                }
+
+                match prompt_line("[A] Advanced menu  /  [Enter] Exit: ")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "a" => return run_advanced_menu(base_opts, Some(selected_dir), channel),
+                    _ => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+fn run_advanced_menu(
+    base_opts: &CliOpts,
+    mut selected_dir: Option<PathBuf>,
+    mut channel: String,
+) -> Result<()> {
     loop {
         println!();
         println!(
@@ -450,7 +745,7 @@ fn run_interactive_menu() -> Result<()> {
         );
         println!("Release channel : {channel}");
         println!("--------------------------------------------------------");
-        println!("  1) Select / Discover game directory");
+        println!("  1) Auto-discover / Change game directory");
         println!("  2) Show installed status & Verify files");
         println!("  3) Check for updates (Public GitHub Releases: {APPROVED_GITHUB_REPO})");
         println!("  4) Install / Update from Public GitHub Releases (unauthenticated)");
@@ -458,13 +753,16 @@ fn run_interactive_menu() -> Result<()> {
         println!("  6) Rollback to latest backup");
         println!("  7) Switch release channel (stable / experimental)");
         println!("  0) Exit");
-        let sel = prompt_line("Choose an option [0-7]: ");
+        let Some(sel) = prompt_line("Advanced option [0-7]: ") else {
+            break;
+        };
         match sel.as_str() {
-            "0" | "q" | "Q" => break,
+            "0" | "q" | "Q" | "" => break,
             "1" => {
-                let p = prompt_line("Enter full Cult of the Lamb folder path: ");
-                if !p.is_empty() {
-                    selected_dir = Some(PathBuf::from(p));
+                let mut discover_opts = base_opts.clone();
+                discover_opts.game_dir = None;
+                if let Some(p) = auto_select_game_dir(&discover_opts) {
+                    selected_dir = Some(p);
                 }
             }
             "2" => {
@@ -483,12 +781,10 @@ fn run_interactive_menu() -> Result<()> {
             }
             "3" => {
                 if let Some(dir) = &selected_dir {
-                    let opts = CliOpts {
-                        game_dir: Some(dir.clone()),
-                        channel: channel.clone(),
-                        use_github: true,
-                        ..Default::default()
-                    };
+                    let mut opts = base_opts.clone();
+                    opts.game_dir = Some(dir.clone());
+                    opts.channel = channel.clone();
+                    opts.use_github = true;
                     if let Err(e) = cmd_check(&opts) {
                         println!("Check failed: {e}");
                     }
@@ -498,20 +794,28 @@ fn run_interactive_menu() -> Result<()> {
             }
             "4" => {
                 if let Some(dir) = &selected_dir {
-                    let confirm = prompt_line("Authorize closed-game Install/Update from GitHub? (yes/no): ");
-                    if confirm.eq_ignore_ascii_case("yes") {
-                        let opts = CliOpts {
-                            game_dir: Some(dir.clone()),
-                            channel: channel.clone(),
-                            use_github: true,
-                            yes: true,
-                            ..Default::default()
-                        };
+                    let confirm = prompt_line(
+                        "Authorize closed-game Install/Update from GitHub? [Y/N]: ",
+                    )
+                    .unwrap_or_default();
+                    if is_affirmative(&confirm) {
+                        let mut opts = base_opts.clone();
+                        opts.game_dir = Some(dir.clone());
+                        opts.channel = channel.clone();
+                        opts.use_github = true;
+                        opts.yes = true;
                         if let Err(e) = cmd_install(&opts) {
                             println!("Install failed: {e}");
+                        } else if let Ok(vrec) = verify_installed(dir) {
+                            println!(
+                                "VERIFY_OK: {} {} (files={})",
+                                vrec.project,
+                                vrec.semver,
+                                vrec.files.len()
+                            );
                         }
                     } else {
-                        println!("Canceled by user.");
+                        println!("CANCELED: No changes were made.");
                     }
                 } else {
                     println!("Select a game directory first (option 1).");
@@ -519,21 +823,23 @@ fn run_interactive_menu() -> Result<()> {
             }
             "5" => {
                 if let Some(dir) = &selected_dir {
-                    let m = prompt_line("Path to bunicult-release.json: ");
-                    let confirm = prompt_line("Authorize closed-game Install/Update from local bundle? (yes/no): ");
-                    if !m.is_empty() && confirm.eq_ignore_ascii_case("yes") {
-                        let opts = CliOpts {
-                            game_dir: Some(dir.clone()),
-                            channel: channel.clone(),
-                            manifest: Some(PathBuf::from(m)),
-                            yes: true,
-                            ..Default::default()
-                        };
+                    let m = prompt_line("Path to bunicult-release.json: ").unwrap_or_default();
+                    let confirm = prompt_line(
+                        "Authorize closed-game Install/Update from local bundle? [Y/N]: ",
+                    )
+                    .unwrap_or_default();
+                    if !m.is_empty() && is_affirmative(&confirm) {
+                        let mut opts = base_opts.clone();
+                        opts.game_dir = Some(dir.clone());
+                        opts.channel = channel.clone();
+                        opts.use_github = false;
+                        opts.manifest = Some(PathBuf::from(m));
+                        opts.yes = true;
                         if let Err(e) = cmd_install(&opts) {
                             println!("Install failed: {e}");
                         }
                     } else {
-                        println!("Canceled by user.");
+                        println!("CANCELED: No changes were made.");
                     }
                 } else {
                     println!("Select a game directory first (option 1).");
@@ -541,18 +847,18 @@ fn run_interactive_menu() -> Result<()> {
             }
             "6" => {
                 if let Some(dir) = &selected_dir {
-                    let confirm = prompt_line("Authorize Rollback to latest backup? (yes/no): ");
-                    if confirm.eq_ignore_ascii_case("yes") {
-                        let opts = CliOpts {
-                            game_dir: Some(dir.clone()),
-                            yes: true,
-                            ..Default::default()
-                        };
+                    let confirm =
+                        prompt_line("Authorize Rollback to latest backup? [Y/N]: ")
+                            .unwrap_or_default();
+                    if is_affirmative(&confirm) {
+                        let mut opts = base_opts.clone();
+                        opts.game_dir = Some(dir.clone());
+                        opts.yes = true;
                         if let Err(e) = cmd_rollback(&opts) {
                             println!("Rollback failed: {e}");
                         }
                     } else {
-                        println!("Canceled by user.");
+                        println!("CANCELED: No changes were made.");
                     }
                 } else {
                     println!("Select a game directory first (option 1).");
@@ -575,15 +881,20 @@ fn run_interactive_menu() -> Result<()> {
 fn real_main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        return run_interactive_menu();
+        return run_automatic_interactive(&default_opts());
     }
     let cmd = args[0].as_str();
     if matches!(cmd, "-h" | "--help" | "help") {
         print_usage();
         return Ok(());
     }
+    if cmd.starts_with('-') {
+        let opts = parse_opts(&args)?;
+        return run_automatic_interactive(&opts);
+    }
     let opts = parse_opts(&args[1..])?;
     match cmd {
+        "interactive" => run_automatic_interactive(&opts),
         "discover" => cmd_discover(&opts),
         "status" => cmd_status(&opts),
         "check" => cmd_check(&opts),

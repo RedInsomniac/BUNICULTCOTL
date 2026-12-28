@@ -1007,3 +1007,285 @@ fn l0_07_public_github_unauthenticated_redirect_error_and_offline_fixtures() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn l0_08_mc011_automatic_double_click_ux_matrix() {
+    use std::process::Stdio;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let root = fresh_temp_dir("mc011_auto_ux");
+    let bundle_dir = root.join("bundle");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    let bundle = build_signed_bundle(
+        &bundle_dir,
+        "experimental",
+        "20261227-mc011",
+        "0.9.5-exp.2",
+        &[("BepInEx/plugins/MultiCult/MultiCult.dll", b"MC011_AUTO_INSTALL_DLL")],
+        None,
+    );
+
+    let manifest_bytes = fs::read(&bundle.manifest_path).unwrap();
+    let sig_bytes = fs::read(&bundle.sig_path).unwrap();
+    let zip_bytes = fs::read(&bundle.archive_path).unwrap();
+    let zip_name = bundle
+        .archive_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // Persistent mock public GitHub Releases server for the full interactive matrix.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let base_srv = base.clone();
+
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (status, body): (u16, Vec<u8>) = if path.contains("/releases") {
+                        let json = serde_json::json!([
+                            {
+                                "tag_name": "v0.9.5-exp.2",
+                                "draft": false,
+                                "prerelease": true,
+                                "assets": [
+                                    {"name": "bunicult-release.json", "size": manifest_bytes.len(), "browser_download_url": format!("{base_srv}/dl/manifest")},
+                                    {"name": "bunicult-release.json.sig", "size": sig_bytes.len(), "browser_download_url": format!("{base_srv}/dl/sig")},
+                                    {"name": zip_name, "size": zip_bytes.len(), "browser_download_url": format!("{base_srv}/dl/zip")}
+                                ]
+                            }
+                        ]);
+                        (200, serde_json::to_vec(&json).unwrap())
+                    } else if path == "/dl/manifest" {
+                        (200, manifest_bytes.clone())
+                    } else if path == "/dl/sig" {
+                        (200, sig_bytes.clone())
+                    } else if path == "/dl/zip" {
+                        (200, zip_bytes.clone())
+                    } else {
+                        (404, b"not found".to_vec())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    fn run_interactive(args: &[&str], stdin_text: &str) -> (bool, String, String) {
+        let mut child = Command::new(exe_path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(stdin_text.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+
+    // 1. Single Steam install + stale/absent drive -> ZERO path typing, auto-check, Y -> INSTALL_OK + VERIFY_OK
+    let steam1 = root.join("steam_single");
+    let game1 = steam1.join("steamapps/common/Cult of the Lamb");
+    make_fake_cotl_install(&game1, true);
+    let stale_root = root.join("absent_drive_Z");
+    let s1 = steam1.to_string_lossy().to_string();
+    let stale_s = stale_root.to_string_lossy().to_string();
+
+    let (ok1, out1, err1) = run_interactive(
+        &[
+            "--steam-root",
+            &stale_s,
+            "--steam-root",
+            &s1,
+            "--allow-loopback-test-http",
+            "--github-api-base",
+            &base,
+            "--test-pubkey",
+            &bundle.pubkey_spec,
+        ],
+        "y\n\n",
+    );
+    assert!(ok1, "auto single-install failed: stdout={out1} stderr={err1}");
+    assert!(out1.contains("AUTO_SELECTED_INSTALL:"), "stdout={out1}");
+    assert!(out1.contains("INSTALL_OK:"), "stdout={out1}");
+    assert!(out1.contains("VERIFY_OK:"), "stdout={out1}");
+    assert_eq!(
+        fs::read(game1.join("BepInEx/plugins/MultiCult/MultiCult.dll")).unwrap(),
+        b"MC011_AUTO_INSTALL_DLL"
+    );
+    let backups_before: usize = fs::read_dir(game1.join("BUNICULT-backups"))
+        .unwrap()
+        .count();
+
+    // 2. Already current -> reports ALREADY_CURRENT and exits cleanly with zero reinstall
+    let (ok2, out2, _) = run_interactive(
+        &[
+            "--steam-root",
+            &s1,
+            "--allow-loopback-test-http",
+            "--github-api-base",
+            &base,
+            "--test-pubkey",
+            &bundle.pubkey_spec,
+        ],
+        "\n",
+    );
+    assert!(ok2, "already-current flow failed: {out2}");
+    assert!(out2.contains("ALREADY_CURRENT:"), "stdout={out2}");
+    assert!(!out2.contains("INSTALL_OK:"), "should not reinstall: {out2}");
+    let backups_after: usize = fs::read_dir(game1.join("BUNICULT-backups"))
+        .unwrap()
+        .count();
+    assert_eq!(backups_before, backups_after);
+
+    // 3. User cancellation ('n') -> CANCELED, zero writes
+    let steam_cancel = root.join("steam_cancel");
+    let game_cancel = steam_cancel.join("steamapps/common/Cult of the Lamb");
+    make_fake_cotl_install(&game_cancel, false);
+    let sc = steam_cancel.to_string_lossy().to_string();
+    let (ok3, out3, _) = run_interactive(
+        &[
+            "--steam-root",
+            &sc,
+            "--allow-loopback-test-http",
+            "--github-api-base",
+            &base,
+            "--test-pubkey",
+            &bundle.pubkey_spec,
+        ],
+        "n\n",
+    );
+    assert!(ok3, "cancel flow failed: {out3}");
+    assert!(out3.contains("CANCELED:"), "stdout={out3}");
+    assert!(!game_cancel
+        .join("BepInEx/plugins/MultiCult/MultiCult.dll")
+        .exists());
+
+    // 4. Closed-game guard (--simulate-game-running) -> ERR_GAME_RUNNING, cancel -> zero writes
+    let (ok4, out4, _) = run_interactive(
+        &[
+            "--steam-root",
+            &sc,
+            "--simulate-game-running",
+            "--allow-loopback-test-http",
+            "--github-api-base",
+            &base,
+            "--test-pubkey",
+            &bundle.pubkey_spec,
+        ],
+        "y\nn\n",
+    );
+    assert!(ok4, "closed-game guard flow failed: {out4}");
+    assert!(out4.contains("ERR_GAME_RUNNING"), "stdout={out4}");
+    assert!(!game_cancel
+        .join("BepInEx/plugins/MultiCult/MultiCult.dll")
+        .exists());
+
+    // 5. Two distinct installs -> numbered selection ('2') with zero path typing
+    let steam_a = root.join("steam_multi_a");
+    let game_a = steam_a.join("steamapps/common/Cult of the Lamb");
+    make_fake_cotl_install(&game_a, false);
+    let steam_b = root.join("steam_multi_b");
+    let game_b = steam_b.join("steamapps/common/Cult of the Lamb");
+    make_fake_cotl_install(&game_b, false);
+    let sa = steam_a.to_string_lossy().to_string();
+    let sb = steam_b.to_string_lossy().to_string();
+    let (ok5, out5, _) = run_interactive(
+        &[
+            "--steam-root",
+            &sa,
+            "--steam-root",
+            &sb,
+            "--allow-loopback-test-http",
+            "--github-api-base",
+            &base,
+            "--test-pubkey",
+            &bundle.pubkey_spec,
+        ],
+        "2\ny\n\n",
+    );
+    assert!(ok5, "multi-install numbered selection failed: {out5}");
+    assert!(out5.contains("SELECTED_INSTALL:"), "stdout={out5}");
+    assert!(out5.contains("VERIFY_OK:"), "stdout={out5}");
+    assert!(!game_a
+        .join("BepInEx/plugins/MultiCult/MultiCult.dll")
+        .exists());
+    assert!(game_b
+        .join("BepInEx/plugins/MultiCult/MultiCult.dll")
+        .exists());
+
+    // 6. Zero installs -> Retry ('r') then Quit ('q') with zero writes
+    let empty_steam = root.join("steam_empty");
+    fs::create_dir_all(&empty_steam).unwrap();
+    let se = empty_steam.to_string_lossy().to_string();
+    let (ok6, out6, _) = run_interactive(&["--steam-root", &se], "r\nq\n");
+    assert!(ok6, "zero-install flow failed: {out6}");
+    assert!(out6.contains("NO_GAME_FOUND"), "stdout={out6}");
+    assert!(out6.contains("CANCELED:"), "stdout={out6}");
+
+    // 7. Offline / unreachable server -> CHECK_FAILED + actionable retry, zero writes
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dead_base = format!("http://127.0.0.1:{dead_port}");
+    let (ok7, out7, _) = run_interactive(
+        &[
+            "--steam-root",
+            &sc,
+            "--allow-loopback-test-http",
+            "--github-api-base",
+            &dead_base,
+            "--test-pubkey",
+            &bundle.pubkey_spec,
+        ],
+        "\n",
+    );
+    assert!(ok7, "offline flow failed: {out7}");
+    assert!(out7.contains("CHECK_FAILED:"), "stdout={out7}");
+    assert!(!game_cancel
+        .join("BepInEx/plugins/MultiCult/MultiCult.dll")
+        .exists());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(root);
+}

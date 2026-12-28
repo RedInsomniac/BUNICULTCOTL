@@ -1,0 +1,41 @@
+name: Publish BUNICULT 0.9.5-exp.2
+on:
+  push:
+    branches:
+      - 'release-publish/v0.9.5-exp.2'
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'RedInsomniac/BUNICULTCOTL'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact signed artifacts
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum --check <<'EOF'
+          7a4af6739abc4b7f4bb6a6e535a09a22f44f22bd4a17497463f0079a9aab42a5  BUNICULTUpdater.exe
+          4588d22afc6be276803cae6bbe13d9a91fd2ff015dbce6e392b9cebbc56ed456  BUNICULT-experimental-0.9.5-exp.2.zip
+          df0b41b13c12cb845e085e359fa559a35aa26ff61075ef99943b42d05e115791  bunicult-release.json
+          4fa6b8516602396c3cfa67fdda9f4649191886ed78ca4325a30c5f1a407ba7c9  bunicult-release.json.sig
+          EOF
+      - name: Publish experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create v0.9.5-exp.2 \
+            release-assets/BUNICULTUpdater.exe \
+            release-assets/BUNICULT-experimental-0.9.5-exp.2.zip \
+            release-assets/bunicult-release.json \
+            release-assets/bunicult-release.json.sig \
+            --repo RedInsomniac/BUNICULTCOTL \
+            --target addcae6ea85a033e94734317cbe20079a0f56fb8 \
+            --prerelease --latest=false \
+            --title 'BUNICULT 0.9.5-exp.2 (Experimental)' \
+            --notes 'Experimental co-op mod and automatic zero-path updater. Double-click to discover Steam, check for updates and confirm installation. Close Cult of the Lamb before updating. This prerelease has passed offline installation and rollback tests; live multiplayer performance and compatibility are not yet verified. Signed release manifest and detached signature are included.'
+

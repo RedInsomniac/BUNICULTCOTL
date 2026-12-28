@@ -203,7 +203,7 @@ namespace COTLMP.Game
                 if (FriendsToCheck(Id) == Mirror)
                     Record(Group.Followers, Key(Kind, Id), FollowerHash((FollowerInfo)Value));
             }
-            else if (Hosting)
+            else if (Hosting || Mirror)
             {
                 Record(Group.Structures, Key(Kind, Id), Hash(Whole));
             }

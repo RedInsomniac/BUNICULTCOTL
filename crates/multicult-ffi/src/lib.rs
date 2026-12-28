@@ -1,6 +1,6 @@
 //! Narrow C ABI bridge (`extern "C"`) for MultiCult C# P/Invoke (`MC-005`).
 //!
-//! Safety and contract guarantees (MultiCult Rust-to-C# FFI ABI v1):
+//! Safety and contract guarantees (per `docs/rust-bridge.md` Rev 1.1 / COLLAB.md Section 12):
 //! - Generation-tagged opaque 64-bit handle tokens (`McHandle = u64`), never raw heap pointers.
 //! - Stale or double-destroyed handles return `MC_ERR_INVALID_HANDLE` with zero UB.
 //! - Per-session `Arc<Mutex<SessionEntry>>` isolation: a panic inside one session poisons ONLY

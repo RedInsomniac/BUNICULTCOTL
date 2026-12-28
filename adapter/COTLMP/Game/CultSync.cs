@@ -1,4 +1,4 @@
-/*
+﻿/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     One cult for both players: the host's world, the friend's hands in it
@@ -65,7 +65,10 @@ namespace COTLMP.Game
             /* The object is gone */
             Gone = 2,
             /* All of an object's members, from its owner, for a check that found it differed */
-            Fix = 3
+            Fix = 3,
+            StructureCollectReq = 4,
+            StructureSnapshot = 5,
+            ManualResyncCult = 6
         }
 
         private const string BaseScene = "Base Biome 1";
@@ -166,6 +169,8 @@ namespace COTLMP.Game
         {
             Ready = PartnerReady = false;
             CultHands.Reset();
+            CultRecruits.ResetPartner();
+            PendingRecruitWholes.Clear();
             Agreed.Clear();
             AgreedData.Clear();
             DataLast.Clear();
@@ -180,6 +185,7 @@ namespace COTLMP.Game
         /// What both sides last agreed on, per object: the object packed whole, as the game saves it
         /// </summary>
         private static readonly Dictionary<string, byte[]> Agreed = new();
+        private static readonly Dictionary<int, (string Name, Vector3 At, byte[] Whole)> PendingRecruitWholes = new();
 
         /* The same for the cult's data, per member, and the members the partner changed so far (for the log) */
         private static readonly Dictionary<string, byte[]> AgreedData = new();
@@ -269,7 +275,7 @@ namespace COTLMP.Game
             {
                 string Name = Member.Name;
                 Type Of = MemberType(Member);
-                return !NotCult.Contains(Name) && !NotCultStarts.Any(Start => Name.StartsWith(Start, StringComparison.Ordinal)) &&
+                return !RecruitTravelPolicy.LocalLifecycleMember(Name) && !NotCult.Contains(Name) && !NotCultStarts.Any(Start => Name.StartsWith(Start, StringComparison.Ordinal)) &&
                        !NotCultEnds.Any(End => Name.EndsWith(End, StringComparison.Ordinal)) &&
                        Of != typeof(StructuresData) && Of != typeof(List<StructuresData>);
             }).ToList();
@@ -325,6 +331,13 @@ namespace COTLMP.Game
                     continue;
                 long Slice = Stopwatch.GetTimestamp();
                 BeginPass();
+                foreach (var Entry in new List<KeyValuePair<int,(string Name, Vector3 At, byte[] Whole)>>(PendingRecruitWholes))
+                {
+                    if (CultRecruits.ProtectLocal(Entry.Key)) continue;
+                    PendingRecruitWholes.Remove(Entry.Key);
+                    try { ApplyWhole(Item.Follower, Entry.Key, Entry.Value.Name, Entry.Value.At, Entry.Value.Whole); }
+                    catch (Exception e) { Plugin.Logger?.LogWarning($"[MC016] Deferred recruit {Entry.Key} could not apply: {e.Message}"); }
+                }
 
                 /* What was agreed when we looked: a partner's object arriving while we look isn't one we lost */
                 HashSet<string> Seen = new(), Before = new(Agreed.Keys);
@@ -375,10 +388,10 @@ namespace COTLMP.Game
                     {
                         byte[] Packed = DataBytes(Member, true);
                         RecordData(Index, Packed);
-                        if (!AgreedData.TryGetValue(Member.Name, out byte[] Was) || !Same(Was, Packed))
+                        if ((Member.Name == "UnlockBaseTeleporter" && Hosting) || !AgreedData.TryGetValue(Member.Name, out byte[] Was) || !Same(Was, Packed))
                         {
                             AgreedData[Member.Name] = Packed;
-                            if (!Back)
+                            if (RecruitTravelPolicy.PublishData(Back, Member.Name, Hosting))
                                 Changed.Add((Member.Name, Packed));
                         }
                     }
@@ -554,7 +567,13 @@ namespace COTLMP.Game
                         ApplyWhole(Kind, Id, Name, Reader);
                         break;
                     case Op.Gone:
+                        if (Kind == Item.Follower) PendingRecruitWholes.Remove(Id);
                         ApplyGone(Kind, Id, Name);
+                        break;
+                    case Op.StructureCollectReq:
+                    case Op.StructureSnapshot:
+                    case Op.ManualResyncCult:
+                        CultStructureSync.OnRelay((byte)Type, Id, Reader);
                         break;
                 }
             }
@@ -600,6 +619,8 @@ namespace COTLMP.Game
                 Agreed[Name] = HostSave.Pack(TypeOf(Kind), Value);
             if (Dress)
                 FollowerManager.FindFollowerByID(Id)?.UpdateOutfit();
+            if (Kind == Item.Structure)
+                CultStructureSync.RefreshStructureVisual(Id);
             if (Fix)
                 Plugin.Logger?.LogInfo($"[COOP] Sync check: {Name} differed from the partner's in {(Differed.Count > 0 ? string.Join(", ", Differed) : "nothing any more")}, took theirs");
         }
@@ -618,7 +639,29 @@ namespace COTLMP.Game
                     continue;
                 if (Fix && !Same(HostSave.Pack(MemberType(Info), Get(Info, DataManager.Instance)), Packed))
                     Differed.Add(Member);
-                Set(Info, DataManager.Instance, HostSave.Unpack(MemberType(Info), Packed));
+                if (Member == "UnlockBaseTeleporter" && !RecruitTravelPolicy.AcceptUnlock(Hosting))
+                    continue; // native host progression controls this reversible tutorial gate
+                object Taken = HostSave.Unpack(MemberType(Info), Packed);
+                if (Member == "DiscoveredLocations" && Taken is List<FollowerLocation> Discovered)
+                {
+                    // Preserve locally discovered destinations; only replay explicitly received native discoveries.
+                    foreach (var Location in RecruitTravelPolicy.NewDiscoveries(DataManager.Instance.DiscoveredLocations, Discovered))
+                        if (Enum.IsDefined(typeof(FollowerLocation), Location) && Location != FollowerLocation.None)
+                            DataManager.Instance.DiscoverLocation(Location);
+                }
+                else if (Member == "Followers_Recruit" && Taken is List<FollowerInfo> Recruits)
+                {
+                    // The native recruit routine still needs its waiting record until RemoveRecruit runs.
+                    var Recruited = new HashSet<int>(DataManager.Instance.Followers.Where(x => x != null).Select(x => x.ID));
+                    Recruits.RemoveAll(x => x == null || Recruited.Contains(x.ID));
+                    foreach (var Local in DataManager.Instance.Followers_Recruit)
+                        if (Local != null && !Recruited.Contains(Local.ID) && CultRecruits.ProtectLocal(Local.ID) && !Recruits.Any(x => x.ID == Local.ID))
+                            Recruits.Add(Local);
+                    Set(Info, DataManager.Instance, Recruits);
+                    Packed = HostSave.Pack(MemberType(Info), Recruits);
+                }
+                else
+                    Set(Info, DataManager.Instance, Taken);
                 AgreedData[Member] = Packed;
                 if (DataLast.ContainsKey(Member))
                     DataLast[Member] = Get(Info, DataManager.Instance);
@@ -696,13 +739,27 @@ namespace COTLMP.Game
         {
             Vector3 At = new(Reader.ReadSingle(), Reader.ReadSingle(), 0f);
             byte[] Whole = Reader.ReadBytes(Reader.ReadInt32());
+            ApplyWhole(Kind, Id, Name, At, Whole);
+        }
+
+        private static void ApplyWhole(Item Kind, int Id, string Name, Vector3 At, byte[] Whole)
+        {
             if (Find(Kind, Id) != null)
                 return;
 
+            if (Kind == Item.Follower && RecruitTravelPolicy.DeferWhole(CultRecruits.ProtectLocal(Id), false))
+            {
+                // The active local native routine owns the waiting object and cleanup. Keep incoming data
+                // bounded and replay only after it completes; never create a second body or kill its coroutine.
+                if (Whole.Length <= 128 * 1024 && (PendingRecruitWholes.Count < 128 || PendingRecruitWholes.ContainsKey(Id)))
+                    PendingRecruitWholes[Id] = (Name, At, Whole);
+                return;
+            }
             object Value = HostSave.Unpack(TypeOf(Kind), Whole);
             if (Kind == Item.Follower)
             {
                 FollowerInfo Info = (FollowerInfo)Value;
+                if (Info == null || Info.ID != Id) return;
                 /* A newcomer the partner recruited: the one waiting here goes first */
                 CultRecruits.TakeAway(Info.ID);
                 DataManager.Instance.Followers.Add(Info);

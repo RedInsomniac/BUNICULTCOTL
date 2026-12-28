@@ -29,8 +29,7 @@ namespace COTLMP.Game
     /// who takes it on their own lamb (their dodge and i-frames still count). The follower's copies
     /// of the enemies stop thinking: they are moved to where the owner's enemies are and play the
     /// owner's animations, and they can't hurt the follower. Follower hits on them still count,
-    /// through CoopSync's shared enemy health. Enemies the owner doesn't have are removed, so a
-    /// room that came out different (another dungeon modifier, say) ends up like the owner's.
+    /// through CoopSync's shared enemy health. Partial pose packets are never interpreted as death; unmatched enemies remain native.
     /// Alone in a room, or outside dungeons, everyone runs their own game.
     /// </remarks>
     internal static class RoomSync
@@ -43,6 +42,8 @@ namespace COTLMP.Game
             public UnitObject[] Units;
             /* A leader's units, whose own death (the fall, the heart, the room opening) still runs while frozen */
             public List<UnitObject> Leaders = new();
+            public List<UnitObject> DisabledUnits = new();
+            public Dictionary<SimpleSpineAnimator, (bool Enabled, bool Update)> Animators = new();
             public Vector3? Target;
             /* The model's own height above the unit (spawn drops, flyers), from the owner */
             public float? SpineZ;
@@ -60,14 +61,14 @@ namespace COTLMP.Game
         /// Enemies come in with their own spawn animation (out of the ground, down from above),
         /// run by their own scripts. They are only taken over once that is done.
         /// </summary>
-        private const float SettleTime = 1.5f, MaxSettleTime = 6f;
+        private const float SettleTime = 1.5f;
 
         private const float SnapshotInterval = 0.1f;
         private const float FollowRate = 14f;
         /// <summary>
-        /// An enemy the owner hasn't reported for this long is gone on the owner's side
+        /// An enemy with no fresh owner pose resumes native control.
         /// </summary>
-        private const float MissingTimeout = 4f, NeverSeenTimeout = 10f;
+        private const float PoseTimeout = 1f;
 
         /* Where the partner is and whether they say they own it */
         internal static string PartnerPlace { get; private set; }
@@ -90,13 +91,34 @@ namespace COTLMP.Game
         internal static void ResetSession()
         {
             PartnerOwns = false;
+            PeerRun = 0;
         }
 
         private static bool IOwn = true;
 
         private static readonly Dictionary<Health, Followed> FollowedEnemies = new();
         private static readonly Dictionary<int, Followed> FollowedByHash = new();
-        private static float FollowingSince;
+        private static int LocalRun, PeerRun;
+        private static readonly Dictionary<int, Pose> PendingPoses = new();
+        private static readonly HashSet<int> AmbiguousHashes = new();
+        private sealed class Pose
+        {
+            public Vector3 Target;
+            public float SpineZ, ScaleX, At;
+            public string Animation;
+            public bool Loop;
+        }
+        internal static void ObservePartnerRun(int Id)
+        {
+            if (PeerRun == Id) return;
+            PeerRun = Id;
+            PartnerPlace = null;
+            PartnerOwns = false;
+            ReleaseAll();
+            WasFollowing = false;
+        }
+        internal static bool NativeSceneBusy => MMTools.MMTransition.IsPlaying || LetterBox.IsPlaying || SceneEnds.Waiting || SharedScenes.HoldingRoom;
+        private static bool RoomReady => !NativeSceneBusy && CoopSync.CurrentPlace() == MyPlace;
         private static float LastHitSent;
         private static bool ApplyingHit;
 
@@ -122,7 +144,7 @@ namespace COTLMP.Game
         /// </summary>
         internal static bool Following => CoopSync.InSession && SharedRoom && !IOwn;
 
-        private static bool SharedRoom => MyPlace != null && MyPlace.Contains("#") && MyPlace == PartnerPlace;
+        private static bool SharedRoom => CombatRoomPolicy.SameRoom(CoopSync.CurrentRun, PeerRun, MyPlace, PartnerPlace);
 
         /// <summary>
         /// Starts the update loops and hooks.
@@ -171,8 +193,9 @@ namespace COTLMP.Game
                     }
 
                     string Place = MMTools.MMTransition.IsPlaying ? null : CoopSync.CurrentPlace();
-                    if (Place != MyPlace)
+                    if (Place != MyPlace || LocalRun != CoopSync.CurrentRun)
                     {
+                        LocalRun = CoopSync.CurrentRun;
                         SetPlace(Place);
                         NextAnnounce = 0f;
                     }
@@ -195,6 +218,8 @@ namespace COTLMP.Game
         /// </summary>
         private static void SetPlace(string Place)
         {
+            ReleaseAll();
+            WasFollowing = false;
             MyPlace = Place;
             IOwn = Place == null || Place != PartnerPlace || !PartnerOwns;
             Refresh();
@@ -265,7 +290,6 @@ namespace COTLMP.Game
 
             if (Follow && !WasFollowing)
             {
-                FollowingSince = Time.realtimeSinceStartup;
                 foreach (var Pair in new List<KeyValuePair<Health, string>>(CoopSync.Enemies))
                 {
                     if (Pair.Key != null && Pair.Value.StartsWith(MyPlace + "|", StringComparison.Ordinal))
@@ -307,7 +331,24 @@ namespace COTLMP.Game
             Entry.Renderer = Entry.Spine != null ? Entry.Spine.GetComponent<MeshRenderer>() : null;
 
             FollowedEnemies[Enemy] = Entry;
-            FollowedByHash[Hash(Id)] = Entry;
+            int Key = Hash(Id);
+            if (AmbiguousHashes.Contains(Key)) return;
+            if (FollowedByHash.TryGetValue(Key, out var Other) && Other != Entry)
+            {
+                AmbiguousHashes.Add(Key);
+                FollowedByHash.Remove(Key);
+                PendingPoses.Remove(Key);
+                Thaw(Other);
+                Other.SeenOnce = false;
+                Plugin.Logger?.LogWarning($"[MC013] Ambiguous enemy hash {Key}; leaving both native");
+                return;
+            }
+            FollowedByHash[Key] = Entry;
+            if (PendingPoses.TryGetValue(Key, out var Cached))
+            {
+                PendingPoses.Remove(Key);
+                if (Time.realtimeSinceStartup - Cached.At <= PoseTimeout) ApplyPose(Entry, Cached);
+            }
         }
 
         /// <summary>
@@ -327,42 +368,33 @@ namespace COTLMP.Game
         /// </summary>
         private static bool TryFreeze(Followed Entry, float Now)
         {
-            if (Entry.Frozen)
-                return true;
-
-            float Age = Now - Entry.Registered;
-            bool Visible = Entry.Renderer == null || (Entry.Renderer.enabled && Entry.Enemy.gameObject.activeInHierarchy);
+            bool Visible = Entry.Enemy.gameObject.activeInHierarchy && (Entry.Renderer == null || Entry.Renderer.enabled);
             bool Spawning = Entry.Enemy.state != null && (Entry.Enemy.state.CURRENT_STATE == StateMachine.State.SpawnIn || Entry.Enemy.state.CURRENT_STATE == StateMachine.State.InActive);
-            if (Age < SettleTime || ((!Visible || Spawning) && Age < MaxSettleTime))
+            if (!CombatRoomPolicy.CanFollow(RoomReady, Entry.SeenOnce, Now - Entry.LastSeen, Now - Entry.Registered,
+                Visible, Spawning || Entry.Enemy.invincible || Entry.Enemy.untouchable, Entry.Enemy.HP > 0f, PoseTimeout, SettleTime))
+            {
+                Thaw(Entry);
                 return false;
-
+            }
+            if (Entry.Frozen) return true;
+            Entry.Frozen = true;
             foreach (UnitObject Unit in Entry.Units)
             {
-                try
+                if (Unit == null || !Unit.enabled) continue;
+                Unit.enabled = false;
+                Entry.DisabledUnits.Add(Unit);
+                if (IsLeader(Unit))
                 {
-                    Unit.StopAllCoroutines();
-                    Unit.enabled = false;
-                    /* Disabled, a unit stops hearing its health's death; a leader's death is its whole ending */
-                    if (IsLeader(Unit))
-                    {
-                        Entry.Enemy.OnDie += Unit.OnDie;
-                        Entry.Leaders.Add(Unit);
-                    }
-                }
-                catch (Exception e)
-                {
-                    PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"Can't stop {Entry.Enemy.name}: {e.Message}");
+                    Entry.Enemy.OnDie += Unit.OnDie;
+                    Entry.Leaders.Add(Unit);
                 }
             }
-            if (Entry.Renderer != null)
-                Entry.Renderer.enabled = true;
-            /* Its animations come from the owner now: its animator mustn't put its own back, on state changes or every frame */
             foreach (SimpleSpineAnimator Animator in Entry.Enemy.GetComponentsInChildren<SimpleSpineAnimator>(true))
             {
+                Entry.Animators[Animator] = (Animator.enabled, Animator.UpdateAnimsOnStateChange);
                 Animator.UpdateAnimsOnStateChange = false;
                 Animator.enabled = false;
             }
-            Entry.Frozen = true;
             return true;
         }
 
@@ -378,70 +410,57 @@ namespace COTLMP.Game
         /// <summary>
         /// Gives the enemies back their own minds, when the owner left or we became the owner.
         /// </summary>
+        private static void Thaw(Followed Entry)
+        {
+            if (!Entry.Frozen) return;
+            Entry.Frozen = false;
+            if (Entry.Enemy != null)
+            {
+                foreach (var Unit in Entry.Leaders)
+                    if (Unit != null) Entry.Enemy.OnDie -= Unit.OnDie;
+                foreach (var Unit in Entry.DisabledUnits)
+                    if (Unit != null) Unit.enabled = true;
+                foreach (var Pair in Entry.Animators)
+                    if (Pair.Key != null)
+                    {
+                        Pair.Key.UpdateAnimsOnStateChange = Pair.Value.Update;
+                        Pair.Key.enabled = Pair.Value.Enabled;
+                    }
+            }
+            Entry.Leaders.Clear();
+            Entry.DisabledUnits.Clear();
+            Entry.Animators.Clear();
+        }
+
         private static void ReleaseAll()
         {
             foreach (Followed Entry in FollowedEnemies.Values)
-            {
-                if (Entry.Enemy == null || !Entry.Frozen)
-                    continue;
-                /* Enabled again, they hear their death themselves */
-                foreach (UnitObject Unit in Entry.Leaders)
-                {
-                    if (Unit != null)
-                        Entry.Enemy.OnDie -= Unit.OnDie;
-                }
-                Entry.Leaders.Clear();
-                foreach (UnitObject Unit in Entry.Units)
-                {
-                    try
-                    {
-                        if (Unit != null)
-                            Unit.enabled = true;
-                    }
-                    catch (Exception e)
-                    {
-                        PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"Can't restart {Entry.Enemy.name}: {e.Message}");
-                    }
-                }
-                try
-                {
-                    /*
-                     * Its own hop or fall was stopped halfway when it was frozen: down onto the ground, out of
-                     * that state (nothing would land it now) and its animator back on
-                     */
-                    foreach (SkeletonAnimation Model in Entry.Enemy.GetComponentsInChildren<SkeletonAnimation>(true))
-                    {
-                        if (Model.transform == Entry.Enemy.transform)
-                            continue;
-                        Vector3 Local = Model.transform.localPosition;
-                        Local.z = 0f;
-                        Model.transform.localPosition = Local;
-                    }
-                    Vector3 Position = Entry.Enemy.transform.position;
-                    Position.z = 0f;
-                    Entry.Enemy.transform.position = Position;
-                    if (Entry.Enemy.state != null)
-                        Entry.Enemy.state.CURRENT_STATE = StateMachine.State.Idle;
-                    foreach (SimpleSpineAnimator Animator in Entry.Enemy.GetComponentsInChildren<SimpleSpineAnimator>(true))
-                    {
-                        Animator.UpdateAnimsOnStateChange = true;
-                        Animator.enabled = true;
-                    }
-                }
-                catch (Exception e)
-                {
-                    PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"Can't land {Entry.Enemy.name}: {e.Message}");
-                }
-            }
+                Thaw(Entry);
             FollowedEnemies.Clear();
             FollowedByHash.Clear();
+            PendingPoses.Clear();
+            AmbiguousHashes.Clear();
+        }
+
+        private static void ApplyPose(Followed Entry, Pose P)
+        {
+            Entry.Target = P.Target;
+            Entry.SpineZ = P.SpineZ;
+            Entry.ScaleX = P.ScaleX;
+            Entry.LastSeen = P.At;
+            Entry.SeenOnce = true;
+            if (P.Animation.Length != 0)
+            {
+                Entry.Animation = P.Animation;
+                Entry.Loop = P.Loop;
+            }
         }
 
         private static void OnSnapshot(BinaryReader Reader)
         {
             string Place = Reader.ReadString();
             int Count = Reader.ReadByte();
-            bool Use = Following && Place == MyPlace;
+            bool Use = Following && RoomReady && Place == MyPlace;
             float Now = Time.realtimeSinceStartup;
 
             for (int Index = 0; Index < Count; Index++)
@@ -451,19 +470,18 @@ namespace COTLMP.Game
                 string Animation = Reader.ReadString();
                 bool Loop = Reader.ReadBoolean();
 
-                if (!Use || !FollowedByHash.TryGetValue(Id, out Followed Entry) || Entry.Enemy == null)
+                if (!Use || AmbiguousHashes.Contains(Id) ||
+                    !CombatRoomPolicy.Finite(X, Y, Z, SpineZ, ScaleX) || Animation.Length > 128)
                     continue;
-
-                /* Height too: enemies that drop in from above would otherwise stay up there */
-                Entry.Target = new Vector3(X, Y, Z);
-                Entry.SpineZ = SpineZ;
-                Entry.ScaleX = ScaleX;
-                Entry.LastSeen = Now;
-                Entry.SeenOnce = true;
-                if (Animation.Length != 0)
+                var P = new Pose { Target = new Vector3(X, Y, Z), SpineZ = SpineZ, ScaleX = ScaleX, Animation = Animation, Loop = Loop, At = Now };
+                if (FollowedByHash.TryGetValue(Id, out Followed Entry) && Entry.Enemy != null)
+                    ApplyPose(Entry, P);
+                else
                 {
-                    Entry.Animation = Animation;
-                    Entry.Loop = Loop;
+                    if (PendingPoses.Count >= 256)
+                        foreach (var Key in new List<int>(PendingPoses.Keys))
+                            if (Now - PendingPoses[Key].At > PoseTimeout) PendingPoses.Remove(Key);
+                    if (PendingPoses.Count < 256 || PendingPoses.ContainsKey(Id)) PendingPoses[Id] = P;
                 }
             }
 
@@ -482,8 +500,22 @@ namespace COTLMP.Game
             while (true)
             {
                 yield return null;
-                if (FollowedEnemies.Count == 0)
+                if (!Following)
+                {
+                    if (FollowedEnemies.Count != 0) ReleaseAll();
                     continue;
+                }
+                if (!RoomReady)
+                {
+                    PendingPoses.Clear();
+                    foreach (var Entry in FollowedEnemies.Values)
+                    {
+                        Thaw(Entry);
+                        Entry.SeenOnce = false;
+                    }
+                    continue;
+                }
+                if (FollowedEnemies.Count == 0) continue;
 
                 /* A round that throws past its entries is logged as an error and the loop goes on: dead, it would leave
                    the enemies here unfollowed for the rest of the session */
@@ -511,22 +543,7 @@ namespace COTLMP.Game
                                 continue;
                             }
 
-                            /* The owner hasn't got this one (anymore): our room came out different, or it died there */
-                            /*
-                             * Seen and then gone for a while: it died there and the kill didn't reach us.
-                             * Never seen at all: our room came out different. Waves spawn at slightly
-                             * different moments on the two sides, so that one waits longer.
-                             */
-                            float Timeout = Entry.SeenOnce ? MissingTimeout : NeverSeenTimeout;
-                            if (SnapshotsApplied > 0 && Now - Entry.LastSeen > Timeout && Now - FollowingSince > Timeout)
-                            {
-                                Plugin.Logger?.LogInfo($"[COOP] Removing {Entry.Enemy.name}, the room's owner doesn't have it");
-                                ++EnemiesRemoved;
-                                CoopSync.KillLocal(Entry.Enemy);
-                                Gone.Add(Entry);
-                                continue;
-                            }
-
+                            /* Partial pose batches do not prove death. */
                             /* Still spawning in on its own */
                             if (!TryFreeze(Entry, Now))
                                 continue;
@@ -571,6 +588,7 @@ namespace COTLMP.Game
                         catch (Exception e)
                         {
                             PrintLogger.Print(DebugLevel.WARNING_LEVEL, DebugComponent.NETWORK_STACK_COMPONENT, $"Following an enemy failed: {e.Message}");
+                            Thaw(Entry);
                             Gone.Add(Entry);
                         }
                     }
@@ -604,7 +622,7 @@ namespace COTLMP.Game
             while (true)
             {
                 yield return Wait;
-                if (!Owning)
+                if (!Owning || !RoomReady)
                     continue;
 
                 try

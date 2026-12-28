@@ -173,6 +173,49 @@ namespace COTLMP.Ui
                     MonoSingleton<UIManager>.Instance.ForceDisableSaving = true;
                 }
             }
+            EnsureHostResyncCultButton(__instance, ____coopButton);
+        }
+
+        private static void EnsureHostResyncCultButton(UIPauseMenuController instance, MMButton coopButton)
+        {
+            if (instance == null || coopButton == null || coopButton.transform.parent == null)
+                return;
+
+            Transform parent = coopButton.transform.parent;
+            Transform existing = parent.Find("BUNICULT_ResyncCultButton");
+            bool showForHost = Server != null &&
+                               Plugin.GlobalsInternal.IsServerCreator &&
+                               Plugin.GlobalsInternal.InGameSession &&
+                               COTLMP.Game.CultSync.IsReady;
+
+            if (!showForHost)
+            {
+                if (existing != null)
+                    existing.gameObject.SetActive(false);
+                return;
+            }
+
+            if (existing == null)
+            {
+                GameObject clone = UnityEngine.Object.Instantiate(coopButton.gameObject, parent);
+                clone.name = "BUNICULT_ResyncCultButton";
+                clone.transform.SetSiblingIndex(coopButton.transform.GetSiblingIndex() + 1);
+                MMButton btn = clone.GetComponent<MMButton>();
+                TextMeshProUGUI label = clone.GetComponentInChildren<TextMeshProUGUI>(true);
+                if (label != null)
+                    label.text = "Resync Cult";
+                if (btn != null)
+                {
+                    btn.onClick.RemoveAllListeners();
+                    btn.onClick.AddListener(() => COTLMP.Game.CultStructureSync.RequestManualResyncCult());
+                }
+                existing = clone.transform;
+            }
+
+            existing.gameObject.SetActive(true);
+            MMButton activeBtn = existing.GetComponent<MMButton>();
+            if (activeBtn != null)
+                activeBtn.interactable = true;
         }
 
         /// <summary>

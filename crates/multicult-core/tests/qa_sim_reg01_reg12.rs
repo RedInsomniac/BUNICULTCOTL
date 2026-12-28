@@ -746,8 +746,8 @@ fn reg10_room_owner_activate_gates_commits_and_rejects_bad_activations() {
 
 
 #[test]
-fn reg10_adversarial_sequencing_cases() {
-    // Tests all 4 adversarial sequencing cases for M1 QA adversarial sequencing:
+fn reg10_faye_1750_adversarial_sequencing_cases() {
+    // Tests all 4 adversarial sequencing cases from Faye's 17:50 ET M1 QA checkpoint:
     // (1) RoomOwnerActivate arriving BEFORE RoomTakeoverSnapshot (even with matching seq=0) must NOT activate.
     // (2) Wrong-room_gen RoomTakeoverSnapshot / RoomOwnerAck must NOT overwrite current state.
     // (3) Duplicate same-epoch RoomOwnerAssign(state_available=false) must NOT regress an Active room.

@@ -781,6 +781,7 @@ namespace COTLMP.Game
             {
                 if (Releasing || HeldTalk != null || ConversationObject == null || !MMConversation.isPlaying || MMConversation.isBark)
                     return;
+                if (CultRecruits.LocalScene) return;
                 string Place = CoopSync.CurrentPlace();
                 if (!ShouldHold(Place))
                     return;
@@ -896,6 +897,13 @@ namespace COTLMP.Game
                 {
                     Send(Event.End, CurrentKey, CurrentPlace, EndReplaced);
                     Plugin.Logger?.LogInfo($"[COOP] Our conversation in {CurrentPlace} was replaced by the next: telling the friend");
+                }
+                if (CultRecruits.LocalScene)
+                {
+                    Current = null;
+                    Led = Waiting = false;
+                    HostLagging(false);
+                    return;
                 }
                 Current = ConversationObject;
                 CurrentKey = KeyOf(ConversationObject);

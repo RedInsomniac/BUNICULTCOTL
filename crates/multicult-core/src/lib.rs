@@ -2,11 +2,13 @@
 //!
 //! Zero threads, I/O, wall-clock calls, Unity, or Steam dependencies.
 //! All time progression is driven explicitly by caller-supplied monotonic `now_ms: u64`.
-//! Aligned with the MultiCult protocol v0.2 state-machine specification.
+//! Aligned with frozen `COLLAB.md` Section 12 + `docs/protocol-v0.md` v0.2.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub use multicult_protocol;
+pub mod cult_reconcile;
+pub mod map_path;
 use multicult_protocol::{
     decode_frame, encode_frame, ActorRecord, Channel, CombatActionReq, CombatOutcomeEvt,
     CultClockSync, EventId, Goodbye, Hello, Message, PlayerHitConfirm, PlayerHitNotice,

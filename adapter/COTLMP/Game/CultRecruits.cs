@@ -44,6 +44,37 @@ namespace COTLMP.Game
 
         private static readonly Dictionary<int, float> PartnerRecruits = new();
         private static readonly HashSet<int> Ours = new();
+        private static readonly Dictionary<int, FollowerRecruit> LocalActive = new();
+
+        private static void PruneLocal()
+        {
+            foreach (var Id in new List<int>(LocalActive.Keys))
+                if (LocalActive[Id] == null)
+                {
+                    LocalActive.Remove(Id);
+                    if (Ours.Remove(Id)) Send(Step.Done, Id);
+                }
+        }
+
+        // A local native recruit scene owns its own callback, camera and scaled coroutine.
+        internal static bool LocalScene
+        {
+            get
+            {
+                PruneLocal();
+                return LocalActive.Count != 0 && CoopSync.CurrentPlace() == "Base Biome 1";
+            }
+        }
+        internal static bool ProtectLocal(int Id)
+        {
+            PruneLocal();
+            return LocalActive.ContainsKey(Id);
+        }
+        internal static void ResetPartner()
+        {
+            PartnerRecruits.Clear();
+            PruneLocal();
+        }
 
         /* Counters for the test harness report */
         internal static int Refused, TakenAway, Started;
@@ -83,6 +114,7 @@ namespace COTLMP.Game
         /// </summary>
         internal static void TakeAway(int Id)
         {
+            if (ProtectLocal(Id)) return; // callers defer; never destroy a running native coroutine
             try
             {
                 foreach (FollowerRecruit Waiting in UnityEngine.Object.FindObjectsOfType<FollowerRecruit>())
@@ -119,7 +151,7 @@ namespace COTLMP.Game
             int Id = Recruit?.Follower?.Brain?.Info?.ID ?? -1;
             if (Id < 0 || !CoopSync.InSession)
                 return true;
-            if (PartnerHas(Id))
+            if (PartnerHas(Id) || ProtectLocal(Id))
             {
                 ++Refused;
                 try
@@ -131,6 +163,7 @@ namespace COTLMP.Game
                 }
                 return false;
             }
+            LocalActive[Id] = Recruit;
             if (Ours.Add(Id))
             {
                 ++Started;
@@ -139,13 +172,25 @@ namespace COTLMP.Game
             return true;
         }
 
+        [HarmonyPatch(typeof(FollowerRecruit), nameof(FollowerRecruit.DoRecruit))]
+        [HarmonyPrefix]
+        private static void NativeRecruitStarted(FollowerRecruit __instance)
+        {
+            int Id = __instance?.Follower?.Brain?.Info?.ID ?? -1;
+            if (Id >= 0 && CoopSync.InSession && CoopSync.CurrentPlace() == "Base Biome 1")
+                LocalActive[Id] = __instance;
+        }
+
         [HarmonyPatch(typeof(FollowerRecruit), "OnRecruitFinished")]
         [HarmonyPostfix]
         private static void Finished(FollowerRecruit __instance)
         {
             int Id = __instance?.Follower?.Brain?.Info?.ID ?? -1;
-            if (Id >= 0 && Ours.Remove(Id))
-                Send(Step.Done, Id);
+            if (Id >= 0)
+            {
+                LocalActive.Remove(Id);
+                if (Ours.Remove(Id)) Send(Step.Done, Id);
+            }
         }
     }
 }

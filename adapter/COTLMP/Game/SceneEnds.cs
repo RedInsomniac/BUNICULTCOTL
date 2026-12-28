@@ -187,7 +187,7 @@ namespace COTLMP.Game
         /* Our scene was the partner's scene too: the same dungeon room at about the same time, or the same talk */
         private static bool SharedWithPartner()
         {
-            if (!CoopSync.InSession || !PartnerScene || IntroCoop.Apart || CoopLife.PartnerFallen || OurPlace == null || PartnerPlace != OurPlace)
+            if (CultRecruits.LocalScene || !CoopSync.InSession || !PartnerScene || IntroCoop.Apart || CoopLife.PartnerFallen || OurPlace == null || PartnerPlace != OurPlace)
                 return false;
             bool overlap = OurTalks.Overlaps(PartnerTalks);
             bool matched = overlap || (OurPlace.Contains("#") && Mathf.Abs(PartnerSince - OurSince) < StartedTogether);

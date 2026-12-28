@@ -23,6 +23,8 @@ namespace MultiCult.Bridge.Tests
             TestBatchFraming();
             TestShadowFailOpenAndInvariants();
             TestTelemetrySinkStandalone();
+            CultReconcileArbiterTests.Run(Check);
+            MapPathArbiterTests.Run(Check);
 
             if (runFfi)
             {
@@ -504,3 +506,4 @@ namespace MultiCult.Bridge.Tests
         }
     }
 }
+

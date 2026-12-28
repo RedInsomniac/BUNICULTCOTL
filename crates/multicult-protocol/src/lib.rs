@@ -1,4 +1,4 @@
-﻿//! MultiCult wire protocol (`MCP2` + read-only legacy `0x173495` header decoder).
+//! MultiCult wire protocol (`MCP2` + read-only legacy `0x173495` header decoder).
 //!
 //! Normative schema owned by `MC-003` (`docs/protocol-v0.md` v0.2, Section 12 frozen).
 //! Zero external dependencies; explicit checked little-endian binary encoding with
@@ -44,6 +44,12 @@ pub const MAX_GAME_VER_BYTES: usize = 64;
 /// Hard pre-allocation cap on entries in unreliable snapshot packets.
 pub const MAX_SNAP_ENTRIES: usize = 40;
 
+/// Hard pre-allocation cap on distinct item stacks per cult structure snapshot (MC-012).
+pub const MAX_STOCK_ITEMS_PER_STRUCTURE: usize = 64;
+
+/// Hard pre-allocation cap on structures in a bounded manual resync commit (MC-012).
+pub const MAX_RESYNC_STRUCTURES: usize = 256;
+
 /// Single-source-of-truth queue and FFI batch hard limits (Section 13 Amendment 3).
 /// Bridge-local caps may be stricter, never larger than these ceilings.
 pub const MAX_CTRL_QUEUE_MSGS: usize = 128;
@@ -68,6 +74,10 @@ pub mod opcodes {
     pub const ROOM_OWNER_ACK: u16 = 0x0104;
     pub const ROOM_LEAVE: u16 = 0x0105;
     pub const ROOM_OWNER_ACTIVATE: u16 = 0x0106;
+    pub const MAP_PICK_REQ: u16 = 0x0107;
+    pub const MAP_PICK_COMMIT: u16 = 0x0108;
+    pub const MAP_STATE_SYNC: u16 = 0x0109;
+    pub const MAP_DIVERGENCE_RECONCILE: u16 = 0x010A;
 
     pub const ENTITY_MANIFEST: u16 = 0x0201;
     pub const ENTITY_SPAWN: u16 = 0x0202;
@@ -95,6 +105,10 @@ pub mod opcodes {
     pub const RECRUIT_EVT: u16 = 0x0602;
     pub const REJOIN_REQUEST: u16 = 0x0603;
     pub const REJOIN_SNAPSHOT: u16 = 0x0604;
+    pub const CULT_COLLECT_REQ: u16 = 0x0605;
+    pub const CULT_STRUCTURE_SNAPSHOT: u16 = 0x0606;
+    pub const RESYNC_REQUEST: u16 = 0x0607;
+    pub const RESYNC_COMMIT: u16 = 0x0608;
 }
 
 /// Deterministic decode/encode validation errors.
@@ -260,6 +274,100 @@ pub struct RoomTakeoverSnapshot {
     pub actors: Vec<ActorRecord>,
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MapPickStatus {
+    Committed = 0,
+    DuplicateIdempotent = 1,
+    ConflictResolvedToWinner = 2,
+    RejectedStaleRun = 3,
+    RejectedStaleLayout = 4,
+    RejectedFutureStep = 5,
+}
+
+impl MapPickStatus {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::Committed),
+            1 => Ok(Self::DuplicateIdempotent),
+            2 => Ok(Self::ConflictResolvedToWinner),
+            3 => Ok(Self::RejectedStaleRun),
+            4 => Ok(Self::RejectedStaleLayout),
+            5 => Ok(Self::RejectedFutureStep),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MapDivergenceReason {
+    RunMismatch = 0,
+    LayoutVersionMismatch = 1,
+    LayerOrFloorMismatch = 2,
+    PathStepMismatch = 3,
+    NodeCoordMismatch = 4,
+    NodeSeedMismatch = 5,
+}
+
+impl MapDivergenceReason {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::RunMismatch),
+            1 => Ok(Self::LayoutVersionMismatch),
+            2 => Ok(Self::LayerOrFloorMismatch),
+            3 => Ok(Self::PathStepMismatch),
+            4 => Ok(Self::NodeCoordMismatch),
+            5 => Ok(Self::NodeSeedMismatch),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapCanonicalPlaceWire {
+    pub run_id: i32,
+    pub layout_ver: u32,
+    pub layer: u16,
+    pub floor: u16,
+    pub path_step: u16,
+    pub node_x: i16,
+    pub node_y: i16,
+    pub node_seed: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapPickReq {
+    pub run_id: i32,
+    pub layout_ver: u32,
+    pub expected_step: u16,
+    pub pick_tx_id: u64,
+    pub actor_peer: u8,
+    pub node_x: i16,
+    pub node_y: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapPickCommit {
+    pub place: MapCanonicalPlaceWire,
+    pub winner_tx_id: u64,
+    pub winner_peer: u8,
+    pub status: MapPickStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapStateSync {
+    pub place: MapCanonicalPlaceWire,
+    pub last_winner_tx_id: u64,
+    pub last_winner_peer: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapDivergenceReconcile {
+    pub reason: MapDivergenceReason,
+    pub authoritative: MapCanonicalPlaceWire,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoomOwnerAck {
     pub room_scope: RoomScope,
@@ -477,6 +585,89 @@ pub struct RejoinSnapshot {
     pub actors: Vec<ActorRecord>,
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CultItemStackWire {
+    pub item_type: i32,
+    pub qty: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CultCollectStatus {
+    Applied = 0,
+    Duplicate = 1,
+    Stale = 2,
+    Rejected = 3,
+}
+
+impl CultCollectStatus {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            0 => Ok(Self::Applied),
+            1 => Ok(Self::Duplicate),
+            2 => Ok(Self::Stale),
+            3 => Ok(Self::Rejected),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CultResyncScope {
+    Cult = 1,
+    CombatRoom = 2,
+}
+
+impl CultResyncScope {
+    pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            1 => Ok(Self::Cult),
+            2 => Ok(Self::CombatRoom),
+            _ => Err(ProtocolError::InvalidEnumValue),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CultCollectReq {
+    pub tx_id: u64,
+    pub actor_peer: u8,
+    pub structure_id: i32,
+    pub structure_type: i32,
+    pub expected_rev: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CultStructureSnapshot {
+    pub structure_id: i32,
+    pub structure_type: i32,
+    pub host_rev: u64,
+    pub acked_tx_id: u64,
+    pub status: CultCollectStatus,
+    pub needs_ui_refresh: bool,
+    pub stock: Vec<CultItemStackWire>,
+    pub granted_to_collector: Vec<CultItemStackWire>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResyncRequest {
+    pub scope: CultResyncScope,
+    pub requester_peer: u8,
+    pub last_known_rev: u64,
+    pub room_epoch: u32,
+    pub cooldown_token: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResyncCommit {
+    pub scope: CultResyncScope,
+    pub cult_rev: u64,
+    pub clock_day: u32,
+    pub clock_minute: u32,
+    pub structures: Vec<CultStructureSnapshot>,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Hello(Hello),
@@ -512,6 +703,14 @@ pub enum Message {
     RecruitEvt(RecruitEvt),
     RejoinRequest(RejoinRequest),
     RejoinSnapshot(RejoinSnapshot),
+    MapPickReq(MapPickReq),
+    MapPickCommit(MapPickCommit),
+    MapStateSync(MapStateSync),
+    MapDivergenceReconcile(MapDivergenceReconcile),
+    CultCollectReq(CultCollectReq),
+    CultStructureSnapshot(CultStructureSnapshot),
+    ResyncRequest(ResyncRequest),
+    ResyncCommit(ResyncCommit),
 }
 
 impl Message {
@@ -533,7 +732,12 @@ impl Message {
             | Self::SceneCommit(_)
             | Self::SceneSafeAbort(_)
             | Self::RejoinRequest(_)
-            | Self::RejoinSnapshot(_) => Channel::CriticalControl,
+            | Self::RejoinSnapshot(_)
+            | Self::MapPickCommit(_)
+            | Self::MapStateSync(_)
+            | Self::MapDivergenceReconcile(_)
+            | Self::ResyncRequest(_)
+            | Self::ResyncCommit(_) => Channel::CriticalControl,
             Self::SnapPlayers(_) | Self::SnapEnemies(_) | Self::SnapHazards(_) => {
                 Channel::SnapshotStream
             }
@@ -577,6 +781,14 @@ impl Message {
             Self::RecruitEvt(_) => RECRUIT_EVT,
             Self::RejoinRequest(_) => REJOIN_REQUEST,
             Self::RejoinSnapshot(_) => REJOIN_SNAPSHOT,
+            Self::MapPickReq(_) => MAP_PICK_REQ,
+            Self::MapPickCommit(_) => MAP_PICK_COMMIT,
+            Self::MapStateSync(_) => MAP_STATE_SYNC,
+            Self::MapDivergenceReconcile(_) => MAP_DIVERGENCE_RECONCILE,
+            Self::CultCollectReq(_) => CULT_COLLECT_REQ,
+            Self::CultStructureSnapshot(_) => CULT_STRUCTURE_SNAPSHOT,
+            Self::ResyncRequest(_) => RESYNC_REQUEST,
+            Self::ResyncCommit(_) => RESYNC_COMMIT,
         }
     }
 }
@@ -632,6 +844,63 @@ impl<'a> Reader<'a> {
     fn read_u32(&mut self) -> Result<u32, ProtocolError> {
         let b: [u8; 4] = self.take(4)?.try_into().unwrap();
         Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, ProtocolError> {
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(i32::from_le_bytes(b))
+    }
+
+    fn read_map_place(&mut self) -> Result<MapCanonicalPlaceWire, ProtocolError> {
+        Ok(MapCanonicalPlaceWire {
+            run_id: self.read_i32()?,
+            layout_ver: self.read_u32()?,
+            layer: self.read_u16()?,
+            floor: self.read_u16()?,
+            path_step: self.read_u16()?,
+            node_x: self.read_i16()?,
+            node_y: self.read_i16()?,
+            node_seed: self.read_u64()?,
+        })
+    }
+
+
+    fn read_item_stacks(&mut self) -> Result<Vec<CultItemStackWire>, ProtocolError> {
+        let count = usize::from(self.read_u8()?);
+        if count > MAX_STOCK_ITEMS_PER_STRUCTURE {
+            return Err(ProtocolError::BoundsExceeded);
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let item_type = self.read_i32()?;
+            let qty = self.read_i32()?;
+            if qty < 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            items.push(CultItemStackWire { item_type, qty });
+        }
+        Ok(items)
+    }
+
+    fn read_cult_structure_snapshot(&mut self) -> Result<CultStructureSnapshot, ProtocolError> {
+        let structure_id = self.read_i32()?;
+        let structure_type = self.read_i32()?;
+        let host_rev = self.read_u64()?;
+        let acked_tx_id = self.read_u64()?;
+        let status = CultCollectStatus::from_u8(self.read_u8()?)?;
+        let needs_ui_refresh = self.read_bool()?;
+        let stock = self.read_item_stacks()?;
+        let granted_to_collector = self.read_item_stacks()?;
+        Ok(CultStructureSnapshot {
+            structure_id,
+            structure_type,
+            host_rev,
+            acked_tx_id,
+            status,
+            needs_ui_refresh,
+            stock,
+            granted_to_collector,
+        })
     }
 
     fn read_u64(&mut self) -> Result<u64, ProtocolError> {
@@ -760,6 +1029,17 @@ fn push_event_id(out: &mut Vec<u8>, e: &EventId) -> Result<(), ProtocolError> {
     out.extend_from_slice(&e.incarnation.to_le_bytes());
     out.extend_from_slice(&e.event_seq.to_le_bytes());
     Ok(())
+}
+
+fn push_map_place(out: &mut Vec<u8>, p: &MapCanonicalPlaceWire) {
+    out.extend_from_slice(&p.run_id.to_le_bytes());
+    out.extend_from_slice(&p.layout_ver.to_le_bytes());
+    out.extend_from_slice(&p.layer.to_le_bytes());
+    out.extend_from_slice(&p.floor.to_le_bytes());
+    out.extend_from_slice(&p.path_step.to_le_bytes());
+    out.extend_from_slice(&p.node_x.to_le_bytes());
+    out.extend_from_slice(&p.node_y.to_le_bytes());
+    out.extend_from_slice(&p.node_seed.to_le_bytes());
 }
 
 fn push_actor(out: &mut Vec<u8>, a: &ActorRecord) -> Result<(), ProtocolError> {
@@ -914,6 +1194,36 @@ pub fn encode_frame(
             out.extend_from_slice(&m.snapshot_commit_seq.to_le_bytes());
             out.push(u8::from(m.room_cleared));
             push_actors(out, &m.actors)?;
+        }
+        Message::MapPickReq(m) => {
+            if m.pick_tx_id == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if m.actor_peer == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            out.extend_from_slice(&m.run_id.to_le_bytes());
+            out.extend_from_slice(&m.layout_ver.to_le_bytes());
+            out.extend_from_slice(&m.expected_step.to_le_bytes());
+            out.extend_from_slice(&m.pick_tx_id.to_le_bytes());
+            out.push(m.actor_peer);
+            out.extend_from_slice(&m.node_x.to_le_bytes());
+            out.extend_from_slice(&m.node_y.to_le_bytes());
+        }
+        Message::MapPickCommit(m) => {
+            push_map_place(out, &m.place);
+            out.extend_from_slice(&m.winner_tx_id.to_le_bytes());
+            out.push(m.winner_peer);
+            out.push(m.status as u8);
+        }
+        Message::MapStateSync(m) => {
+            push_map_place(out, &m.place);
+            out.extend_from_slice(&m.last_winner_tx_id.to_le_bytes());
+            out.push(m.last_winner_peer);
+        }
+        Message::MapDivergenceReconcile(m) => {
+            out.push(m.reason as u8);
+            push_map_place(out, &m.authoritative);
         }
         Message::RoomOwnerAck(m) => {
             push_room_scope(out, &m.room_scope);
@@ -1158,6 +1468,45 @@ pub fn encode_frame(
             out.push(u8::from(m.room_cleared));
             push_actors(out, &m.actors)?;
         }
+        Message::CultCollectReq(m) => {
+            if m.tx_id == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            if m.actor_peer == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            out.extend_from_slice(&m.tx_id.to_le_bytes());
+            out.push(m.actor_peer);
+            out.extend_from_slice(&m.structure_id.to_le_bytes());
+            out.extend_from_slice(&m.structure_type.to_le_bytes());
+            out.extend_from_slice(&m.expected_rev.to_le_bytes());
+        }
+        Message::CultStructureSnapshot(m) => {
+            push_cult_structure_snapshot(out, m)?;
+        }
+        Message::ResyncRequest(m) => {
+            if m.requester_peer == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            out.push(m.scope as u8);
+            out.push(m.requester_peer);
+            out.extend_from_slice(&m.last_known_rev.to_le_bytes());
+            out.extend_from_slice(&m.room_epoch.to_le_bytes());
+            out.extend_from_slice(&m.cooldown_token.to_le_bytes());
+        }
+        Message::ResyncCommit(m) => {
+            if m.structures.len() > MAX_RESYNC_STRUCTURES {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            out.push(m.scope as u8);
+            out.extend_from_slice(&m.cult_rev.to_le_bytes());
+            out.extend_from_slice(&m.clock_day.to_le_bytes());
+            out.extend_from_slice(&m.clock_minute.to_le_bytes());
+            out.extend_from_slice(&(m.structures.len() as u16).to_le_bytes());
+            for s in &m.structures {
+                push_cult_structure_snapshot(out, s)?;
+            }
+        }
     }
 
     let total_len = out.len() - start;
@@ -1179,6 +1528,36 @@ pub fn encode_frame(
     hdr[8..10].copy_from_slice(&opcode.to_le_bytes());
     hdr[10..12].copy_from_slice(&(payload_len as u16).to_le_bytes());
     hdr[12..16].copy_from_slice(&incarnation.to_le_bytes());
+    Ok(())
+}
+
+fn push_item_stacks(out: &mut Vec<u8>, items: &[CultItemStackWire]) -> Result<(), ProtocolError> {
+    if items.len() > MAX_STOCK_ITEMS_PER_STRUCTURE {
+        return Err(ProtocolError::BoundsExceeded);
+    }
+    out.push(items.len() as u8);
+    for it in items {
+        if it.qty < 0 {
+            return Err(ProtocolError::BoundsExceeded);
+        }
+        out.extend_from_slice(&it.item_type.to_le_bytes());
+        out.extend_from_slice(&it.qty.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn push_cult_structure_snapshot(
+    out: &mut Vec<u8>,
+    s: &CultStructureSnapshot,
+) -> Result<(), ProtocolError> {
+    out.extend_from_slice(&s.structure_id.to_le_bytes());
+    out.extend_from_slice(&s.structure_type.to_le_bytes());
+    out.extend_from_slice(&s.host_rev.to_le_bytes());
+    out.extend_from_slice(&s.acked_tx_id.to_le_bytes());
+    out.push(s.status as u8);
+    out.push(u8::from(s.needs_ui_refresh));
+    push_item_stacks(out, &s.stock)?;
+    push_item_stacks(out, &s.granted_to_collector)?;
     Ok(())
 }
 
@@ -1259,6 +1638,43 @@ pub fn decode_frame(frame: &[u8]) -> Result<(FrameHeader, Message), ProtocolErro
             snapshot_commit_seq: r.read_u64()?,
             room_cleared: r.read_bool()?,
             actors: r.read_actors()?,
+        }),
+        MAP_PICK_REQ => {
+            let run_id = r.read_i32()?;
+            let layout_ver = r.read_u32()?;
+            let expected_step = r.read_u16()?;
+            let pick_tx_id = r.read_u64()?;
+            if pick_tx_id == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            let actor_peer = r.read_u8()?;
+            if actor_peer == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            Message::MapPickReq(MapPickReq {
+                run_id,
+                layout_ver,
+                expected_step,
+                pick_tx_id,
+                actor_peer,
+                node_x: r.read_i16()?,
+                node_y: r.read_i16()?,
+            })
+        }
+        MAP_PICK_COMMIT => Message::MapPickCommit(MapPickCommit {
+            place: r.read_map_place()?,
+            winner_tx_id: r.read_u64()?,
+            winner_peer: r.read_u8()?,
+            status: MapPickStatus::from_u8(r.read_u8()?)?,
+        }),
+        MAP_STATE_SYNC => Message::MapStateSync(MapStateSync {
+            place: r.read_map_place()?,
+            last_winner_tx_id: r.read_u64()?,
+            last_winner_peer: r.read_u8()?,
+        }),
+        MAP_DIVERGENCE_RECONCILE => Message::MapDivergenceReconcile(MapDivergenceReconcile {
+            reason: MapDivergenceReason::from_u8(r.read_u8()?)?,
+            authoritative: r.read_map_place()?,
         }),
         ROOM_OWNER_ACK => Message::RoomOwnerAck(RoomOwnerAck {
             room_scope: r.read_room_scope()?,
@@ -1506,6 +1922,61 @@ pub fn decode_frame(frame: &[u8]) -> Result<(FrameHeader, Message), ProtocolErro
             room_cleared: r.read_bool()?,
             actors: r.read_actors()?,
         }),
+        CULT_COLLECT_REQ => {
+            let tx_id = r.read_u64()?;
+            if tx_id == 0 {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            let actor_peer = r.read_u8()?;
+            if actor_peer == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            Message::CultCollectReq(CultCollectReq {
+                tx_id,
+                actor_peer,
+                structure_id: r.read_i32()?,
+                structure_type: r.read_i32()?,
+                expected_rev: r.read_u64()?,
+            })
+        }
+        CULT_STRUCTURE_SNAPSHOT => {
+            Message::CultStructureSnapshot(r.read_cult_structure_snapshot()?)
+        }
+        RESYNC_REQUEST => {
+            let scope = CultResyncScope::from_u8(r.read_u8()?)?;
+            let requester_peer = r.read_u8()?;
+            if requester_peer == 0 {
+                return Err(ProtocolError::InvalidPeerId);
+            }
+            Message::ResyncRequest(ResyncRequest {
+                scope,
+                requester_peer,
+                last_known_rev: r.read_u64()?,
+                room_epoch: r.read_u32()?,
+                cooldown_token: r.read_u32()?,
+            })
+        }
+        RESYNC_COMMIT => {
+            let scope = CultResyncScope::from_u8(r.read_u8()?)?;
+            let cult_rev = r.read_u64()?;
+            let clock_day = r.read_u32()?;
+            let clock_minute = r.read_u32()?;
+            let count = usize::from(r.read_u16()?);
+            if count > MAX_RESYNC_STRUCTURES {
+                return Err(ProtocolError::BoundsExceeded);
+            }
+            let mut structures = Vec::with_capacity(count);
+            for _ in 0..count {
+                structures.push(r.read_cult_structure_snapshot()?);
+            }
+            Message::ResyncCommit(ResyncCommit {
+                scope,
+                cult_rev,
+                clock_day,
+                clock_minute,
+                structures,
+            })
+        }
         _ => return Err(ProtocolError::UnknownOpcode),
     };
 
@@ -1779,5 +2250,308 @@ mod tests {
         assert_eq!(buf.as_slice(), expected);
         let (_, decoded) = decode_frame(expected).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn mc012_cult_reconcile_golden_round_trips() {
+        let snap = CultStructureSnapshot {
+            structure_id: 101,
+            structure_type: 42,
+            host_rev: 3,
+            acked_tx_id: 77,
+            status: CultCollectStatus::Applied,
+            needs_ui_refresh: true,
+            stock: vec![],
+            granted_to_collector: vec![
+                CultItemStackWire { item_type: 1, qty: 7 },
+                CultItemStackWire { item_type: 2, qty: 11 },
+            ],
+        };
+        let msgs = [
+            Message::CultCollectReq(CultCollectReq {
+                tx_id: 77,
+                actor_peer: 2,
+                structure_id: 101,
+                structure_type: 42,
+                expected_rev: 2,
+            }),
+            Message::CultStructureSnapshot(snap.clone()),
+            Message::ResyncRequest(ResyncRequest {
+                scope: CultResyncScope::Cult,
+                requester_peer: 1,
+                last_known_rev: 3,
+                room_epoch: 0,
+                cooldown_token: 1,
+            }),
+            Message::ResyncCommit(ResyncCommit {
+                scope: CultResyncScope::Cult,
+                cult_rev: 3,
+                clock_day: 3,
+                clock_minute: 1105,
+                structures: vec![snap],
+            }),
+        ];
+        for msg in msgs {
+            let mut buf = Vec::new();
+            encode_frame(&msg, 4, &mut buf).unwrap();
+            let (hdr, decoded) = decode_frame(&buf).unwrap();
+            assert_eq!(hdr.msg_type, msg.opcode());
+            assert_eq!(hdr.channel, msg.channel());
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn mc012_cult_reconcile_negative_vectors() {
+        let mut buf = Vec::new();
+        // Zero tx_id and zero actor_peer rejected.
+        assert_eq!(
+            encode_frame(
+                &Message::CultCollectReq(CultCollectReq {
+                    tx_id: 0,
+                    actor_peer: 2,
+                    structure_id: 1,
+                    structure_type: 1,
+                    expected_rev: 0,
+                }),
+                1,
+                &mut buf
+            ),
+            Err(ProtocolError::BoundsExceeded)
+        );
+        assert_eq!(
+            encode_frame(
+                &Message::CultCollectReq(CultCollectReq {
+                    tx_id: 1,
+                    actor_peer: 0,
+                    structure_id: 1,
+                    structure_type: 1,
+                    expected_rev: 0,
+                }),
+                1,
+                &mut buf
+            ),
+            Err(ProtocolError::InvalidPeerId)
+        );
+
+        // Negative stock qty rejected.
+        assert_eq!(
+            encode_frame(
+                &Message::CultStructureSnapshot(CultStructureSnapshot {
+                    structure_id: 1,
+                    structure_type: 1,
+                    host_rev: 1,
+                    acked_tx_id: 1,
+                    status: CultCollectStatus::Applied,
+                    needs_ui_refresh: true,
+                    stock: vec![CultItemStackWire { item_type: 1, qty: -1 }],
+                    granted_to_collector: vec![],
+                }),
+                1,
+                &mut buf
+            ),
+            Err(ProtocolError::BoundsExceeded)
+        );
+
+        // Over-cap stock (> 64) rejected.
+        let too_many: Vec<CultItemStackWire> = (0..65)
+            .map(|i| CultItemStackWire { item_type: i, qty: 1 })
+            .collect();
+        assert_eq!(
+            encode_frame(
+                &Message::CultStructureSnapshot(CultStructureSnapshot {
+                    structure_id: 1,
+                    structure_type: 1,
+                    host_rev: 1,
+                    acked_tx_id: 1,
+                    status: CultCollectStatus::Applied,
+                    needs_ui_refresh: true,
+                    stock: too_many,
+                    granted_to_collector: vec![],
+                }),
+                1,
+                &mut buf
+            ),
+            Err(ProtocolError::BoundsExceeded)
+        );
+
+        // Invalid status, invalid scope, wrong channel, truncation, trailing bytes.
+        let snap = Message::CultStructureSnapshot(CultStructureSnapshot {
+            structure_id: 1,
+            structure_type: 1,
+            host_rev: 2,
+            acked_tx_id: 9,
+            status: CultCollectStatus::Applied,
+            needs_ui_refresh: true,
+            stock: vec![],
+            granted_to_collector: vec![],
+        });
+        buf.clear();
+        encode_frame(&snap, 1, &mut buf).unwrap();
+
+        let mut bad_status = buf.clone();
+        bad_status[HEADER_SIZE + 24] = 9;
+        assert_eq!(decode_frame(&bad_status), Err(ProtocolError::InvalidEnumValue));
+
+        let mut bad_bool = buf.clone();
+        bad_bool[HEADER_SIZE + 25] = 2;
+        assert_eq!(decode_frame(&bad_bool), Err(ProtocolError::InvalidEnumValue));
+
+        let mut bad_chan = buf.clone();
+        bad_chan[5] = Channel::CriticalControl as u8;
+        assert_eq!(decode_frame(&bad_chan), Err(ProtocolError::InvalidChannel));
+
+        let mut trailing = buf.clone();
+        trailing.push(0xFF);
+        let new_plen = (trailing.len() - HEADER_SIZE) as u16;
+        trailing[10..12].copy_from_slice(&new_plen.to_le_bytes());
+        assert_eq!(decode_frame(&trailing), Err(ProtocolError::TrailingBytes));
+
+        // Invalid ResyncScope (0 and 3).
+        let req = Message::ResyncRequest(ResyncRequest {
+            scope: CultResyncScope::Cult,
+            requester_peer: 1,
+            last_known_rev: 0,
+            room_epoch: 0,
+            cooldown_token: 0,
+        });
+        buf.clear();
+        encode_frame(&req, 1, &mut buf).unwrap();
+        buf[HEADER_SIZE] = 0;
+        assert_eq!(decode_frame(&buf), Err(ProtocolError::InvalidEnumValue));
+        buf[HEADER_SIZE] = 3;
+        assert_eq!(decode_frame(&buf), Err(ProtocolError::InvalidEnumValue));
+    }
+
+    #[test]
+    fn mc014_map_path_golden_round_trips() {
+        let host_place = MapCanonicalPlaceWire {
+            run_id: -1_078_315_589,
+            layout_ver: 1,
+            layer: 2,
+            floor: 3,
+            path_step: 2,
+            node_x: 2,
+            node_y: -2,
+            node_seed: 0x1122_3344_5566_7788,
+        };
+        let msgs = [
+            Message::MapPickReq(MapPickReq {
+                run_id: -1_078_315_589,
+                layout_ver: 1,
+                expected_step: 1,
+                pick_tx_id: 9001,
+                actor_peer: 2,
+                node_x: 3,
+                node_y: 2,
+            }),
+            Message::MapPickCommit(MapPickCommit {
+                place: host_place,
+                winner_tx_id: 9001,
+                winner_peer: 1,
+                status: MapPickStatus::ConflictResolvedToWinner,
+            }),
+            Message::MapStateSync(MapStateSync {
+                place: host_place,
+                last_winner_tx_id: 9001,
+                last_winner_peer: 1,
+            }),
+            Message::MapDivergenceReconcile(MapDivergenceReconcile {
+                reason: MapDivergenceReason::PathStepMismatch,
+                authoritative: host_place,
+            }),
+        ];
+        for msg in msgs {
+            let mut buf = Vec::new();
+            encode_frame(&msg, 7, &mut buf).unwrap();
+            let (hdr, decoded) = decode_frame(&buf).unwrap();
+            assert_eq!(hdr.msg_type, msg.opcode());
+            assert_eq!(hdr.channel, msg.channel());
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn mc014_map_path_negative_vectors() {
+        // Zero pick_tx_id and zero actor_peer rejected on encode and decode.
+        let mut buf = Vec::new();
+        let bad_tx = Message::MapPickReq(MapPickReq {
+            run_id: -1_078_315_589,
+            layout_ver: 1,
+            expected_step: 1,
+            pick_tx_id: 0,
+            actor_peer: 2,
+            node_x: 1,
+            node_y: 3,
+        });
+        assert_eq!(encode_frame(&bad_tx, 1, &mut buf), Err(ProtocolError::BoundsExceeded));
+
+        let bad_peer = Message::MapPickReq(MapPickReq {
+            run_id: -1_078_315_589,
+            layout_ver: 1,
+            expected_step: 1,
+            pick_tx_id: 1,
+            actor_peer: 0,
+            node_x: 1,
+            node_y: 3,
+        });
+        assert_eq!(encode_frame(&bad_peer, 1, &mut buf), Err(ProtocolError::InvalidPeerId));
+
+        // Valid commit mutated for invalid enum, wrong channel, truncation, and trailing bytes.
+        let commit = Message::MapPickCommit(MapPickCommit {
+            place: MapCanonicalPlaceWire {
+                run_id: -1_078_315_589,
+                layout_ver: 1,
+                layer: 2,
+                floor: 3,
+                path_step: 2,
+                node_x: 2,
+                node_y: -2,
+                node_seed: 42,
+            },
+            winner_tx_id: 10,
+            winner_peer: 1,
+            status: MapPickStatus::Committed,
+        });
+        buf.clear();
+        encode_frame(&commit, 1, &mut buf).unwrap();
+
+        let mut bad_status = buf.clone();
+        *bad_status.last_mut().unwrap() = 6;
+        assert_eq!(decode_frame(&bad_status), Err(ProtocolError::InvalidEnumValue));
+
+        let mut bad_chan = buf.clone();
+        bad_chan[5] = Channel::ReliableEvent as u8;
+        assert_eq!(decode_frame(&bad_chan), Err(ProtocolError::InvalidChannel));
+
+        let mut truncated = buf[..buf.len() - 1].to_vec();
+        let new_plen = (truncated.len() - HEADER_SIZE) as u16;
+        truncated[10..12].copy_from_slice(&new_plen.to_le_bytes());
+        assert_eq!(decode_frame(&truncated), Err(ProtocolError::UnexpectedEof));
+
+        let mut trailing = buf.clone();
+        trailing.push(0xAA);
+        let new_plen = (trailing.len() - HEADER_SIZE) as u16;
+        trailing[10..12].copy_from_slice(&new_plen.to_le_bytes());
+        assert_eq!(decode_frame(&trailing), Err(ProtocolError::TrailingBytes));
+
+        // Invalid MapDivergenceReason rejected.
+        let rec = Message::MapDivergenceReconcile(MapDivergenceReconcile {
+            reason: MapDivergenceReason::PathStepMismatch,
+            authoritative: MapCanonicalPlaceWire {
+                run_id: -1_078_315_589,
+                layout_ver: 1,
+                layer: 2,
+                floor: 3,
+                path_step: 2,
+                node_x: 2,
+                node_y: -2,
+                node_seed: 42,
+            },
+        });
+        buf.clear();
+        encode_frame(&rec, 1, &mut buf).unwrap();
+        buf[HEADER_SIZE] = 99;
+        assert_eq!(decode_frame(&buf), Err(ProtocolError::InvalidEnumValue));
     }
 }

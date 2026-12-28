@@ -1,8 +1,8 @@
-/*
- * PROJECT:     Cult of the Lamb Multiplayer Mod
+﻿/*
+ * PROJECT:     Cult of the Lamb Multiplayer Mod / MultiCult
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
- * PURPOSE:     Both players get the host's map between floors and go where the first of them picks
- * COPYRIGHT:	Copyright 2026 COTLMP contributors
+ * PURPOSE:     Both players share the host's map layout version and host-committed path steps (MC-014)
+ * COPYRIGHT:   Copyright 2026 COTLMP / MultiCult contributors
  */
 
 /* IMPORTS ********************************************************************/
@@ -12,6 +12,7 @@ using I2.Loc;
 using Lamb.UI;
 using Map;
 using MMBiomeGeneration;
+using MultiCult.Bridge;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -24,26 +25,24 @@ using UnityEngine;
 namespace COTLMP.Game
 {
     /// <summary>
-    /// Keeps the map between floors the same for both players.
+    /// Keeps the map between floors and every committed path stop authoritative for both players.
     /// </summary>
-    /// <remarks>
-    /// The game builds the map of a run (which floors, rewards and modifiers come next) the first
-    /// time it is shown, from a seed and from the player's save: objectives, unlocks and inventory
-    /// decide some of the nodes, so two saves never build the same map. The host builds theirs as
-    /// soon as the first room of the run is up and sends it node by node; the joining player's game
-    /// takes it in place of its own. Either player picks the way: whoever reaches the map and picks
-    /// first, the other's map takes that pick as soon as it is open, with the node as the picker
-    /// had it (a shuffle or a curse on their side may have changed it). If both pick the same step
-    /// at once, each goes their own way and the log says so.
-    /// </remarks>
     internal static class MapSync
     {
         private enum Step : byte
         {
-            /* The host's map: run, how many maps the run had before, the nodes */
+            /* The host's map: run, map index, nodes, floors, layout version, host accepted stop */
             Layout = 1,
-            /* A player went to a node: run, map, step on the path, whether on the host's map, the node */
-            Pick = 2
+            /* Legacy pick packet kept for read-compatibility */
+            Pick = 2,
+            /* MC-014 guest -> host pick intent (single pending pick resolution) */
+            PickRequest = 3,
+            /* MC-014 host -> guest authoritative committed pick */
+            PickCommit = 4,
+            /* MC-014 host -> guest authoritative state verification & divergence gate */
+            StateSync = 5,
+            /* MC-014 guest -> host explicit reconciliation request on divergence */
+            ResyncRequest = 6
         }
 
         private sealed class NodeData
@@ -58,20 +57,56 @@ namespace COTLMP.Game
         private static readonly PropertyInfo CurrentMapProperty = AccessTools.Property(typeof(MapManager), nameof(MapManager.CurrentMap));
         private static readonly FieldInfo GeneratorNodes = AccessTools.Field(typeof(MapGenerator), "nodes");
 
+        /* Authoritative MC-014 map-path arbiter (lazily recreated if host role flips across sessions) */
+        private static MapPathArbiter _arbiter;
+        private static bool _arbiterIsHost;
+
+        private static MapPathArbiter Arbiter
+        {
+            get
+            {
+                bool host = IsHost;
+                if (_arbiter == null || _arbiterIsHost != host)
+                {
+                    _arbiter = new MapPathArbiter(host);
+                    _arbiterIsHost = host;
+                }
+                return _arbiter;
+            }
+        }
+
         /* Maps built in this run, on our side */
         private static int MapRun, MapCount;
 
-        /* What we sent, again for a player who (re)joins: the host's map, either player's picks */
+        /* Cached host layout + committed picks for late-join / reconnect / resync replay */
         private static byte[] SentLayout;
-        private static readonly List<byte[]> SentPicks = new();
+        private static readonly List<byte[]> SentCommits = new();
 
         /* Joining player: the host's maps of the run */
         private static int HostRun;
         private static readonly Dictionary<int, List<NodeData>> HostLayouts = new();
+        private static readonly Dictionary<int, uint> HostLayoutVersions = new();
+        private static readonly Dictionary<int, int> HostLayoutStops = new();
 
-        /* The partner's picks of the run */
+        /* Authoritative committed picks keyed by (MapIndex, MapPathStep) */
         private static int PartnerPickRun;
         private static readonly Dictionary<(int Map, int Step), NodeData> PartnerPicks = new();
+
+        /* Guest bounded pending-pick resend state */
+        private static Node PendingGuestNode;
+        private static int PendingGuestStep = -1;
+        private static ulong PendingGuestTxId;
+        private static float PendingGuestSentAt;
+        private static int PendingGuestRetries;
+        private const float PendingPickRetryInterval = 0.5f;
+        private const int MaxPendingPickRetries = 6;
+
+        /* Bounded divergence resync cooldown */
+        private static float LastResyncRequestedAt = -10f;
+        private const float ResyncCooldownSeconds = 1.5f;
+
+        /* Solo offline fallback stop counter (never used while in co-op on host map) */
+        private static int SoloStopRun, SoloStops;
 
         /* Joining player: the map on screen comes from the host */
         private static bool Following;
@@ -83,7 +118,7 @@ namespace COTLMP.Game
         private static Dictionary<string, DungeonModifier> Modifiers;
 
         /* Counters for the test harness report */
-        internal static int LayoutsSent, LayoutsAdopted, PicksSent, PicksApplied, Conflicts;
+        internal static int LayoutsSent, LayoutsAdopted, PicksSent, PicksApplied, Conflicts, DivergencesDetected, ResyncsRequested;
 
         private static bool IsHost => Plugin.GlobalsInternal.IsServerCreator;
 
@@ -103,6 +138,16 @@ namespace COTLMP.Game
 
         internal static int MapIndex => MapRun == CoopSync.CurrentRun ? MapCount : 0;
 
+        /// <summary>
+        /// MC-014 authoritative layout version for the active run/map.
+        /// </summary>
+        internal static uint LayoutVersion => Arbiter.RunId == CoopSync.CurrentRun ? Arbiter.LayoutVersion : 0u;
+
+        /// <summary>
+        /// True when guest path/stop state diverged from host and awaits reconciliation.
+        /// </summary>
+        internal static bool IsPathDiverged => CoopSync.InSession && Arbiter.IsDiverged;
+
         public static void Initialize()
         {
             BiomeGenerator.OnBiomeChangeRoom += BuildEarly;
@@ -121,13 +166,23 @@ namespace COTLMP.Game
         /* Our map is the one both share */
         private static bool OnHostMap => IsHost || Following;
 
-        /* Ways taken on the maps of the run so far, ours and the partner's alike (they are the same) */
-        private static int StopRun, Stops;
-
         /// <summary>
-        /// How many ways the run has taken on its maps: the same for both players at the same stop
+        /// Authoritative run-wide stop index (MC-014). Preserved in CurrentPlace so
+        /// resource/follower stops on the same floor stay distinct, while eliminating
+        /// unconditional local AddNodeToPath drift.
         /// </summary>
-        internal static int Stop => StopRun == CoopSync.CurrentRun ? Stops : 0;
+        internal static int Stop
+        {
+            get
+            {
+                int Run = CoopSync.CurrentRun;
+                if (Run == 0)
+                    return 0;
+                if (CoopSync.InSession && Arbiter.RunId == Run && (Arbiter.LayoutVersion > 0 || Arbiter.AcceptedStop > 0))
+                    return Arbiter.AcceptedStop;
+                return SoloStopRun == Run ? SoloStops : 0;
+            }
+        }
 
         private static void CountMap()
         {
@@ -136,18 +191,60 @@ namespace COTLMP.Game
                 MapRun = CoopSync.CurrentRun;
                 MapCount = 0;
                 SentLayout = null;
-                SentPicks.Clear();
+                SentCommits.Clear();
+                ClearPendingGuestPick();
+                Arbiter.ResetForRun(MapRun);
             }
             ++MapCount;
         }
 
+        private static void ClearPendingGuestPick()
+        {
+            PendingGuestNode = null;
+            PendingGuestStep = -1;
+            PendingGuestTxId = 0;
+            PendingGuestRetries = 0;
+            Arbiter.ClearPendingGuestPick();
+        }
+
+        private static ulong ComputeNodeSeed(int RunId, int MapIdx, Node Item)
+        {
+            unchecked
+            {
+                ulong h = 14695981039346656037UL;
+                void Mix(ulong v) { h ^= v; h *= 1099511628211UL; }
+                Mix((ulong)(uint)RunId);
+                Mix((ulong)(uint)MapIdx);
+                Mix((ulong)(uint)(Item?.point.x ?? 0));
+                Mix((ulong)(uint)(Item?.point.y ?? 0));
+                Mix((ulong)(uint)(Item != null ? (int)Item.nodeType : 0));
+                Mix((ulong)(uint)(Item != null ? (int)Item.DungeonLocation : 0));
+                if (BiomeGenerator.Instance != null)
+                    Mix((ulong)(uint)BiomeGenerator.Instance.Seed);
+                return h;
+            }
+        }
+
+        private static ulong ComputeNodeSeed(int RunId, int MapIdx, NodeData Item)
+        {
+            unchecked
+            {
+                ulong h = 14695981039346656037UL;
+                void Mix(ulong v) { h ^= v; h *= 1099511628211UL; }
+                Mix((ulong)(uint)RunId);
+                Mix((ulong)(uint)MapIdx);
+                Mix((ulong)(uint)(Item?.X ?? 0));
+                Mix((ulong)(uint)(Item?.Y ?? 0));
+                Mix((ulong)(uint)(Item?.Type ?? 0));
+                Mix((ulong)(uint)(Item?.Location ?? 0));
+                if (BiomeGenerator.Instance != null)
+                    Mix((ulong)(uint)BiomeGenerator.Instance.Seed);
+                return h;
+            }
+        }
+
         /* HOST ***************************************************************/
 
-        /// <summary>
-        /// The host builds the run's map once its first room is up, so it is with the partner
-        /// before they reach the end of the floor. The floor seed and the random state the
-        /// game would have had are put back.
-        /// </summary>
         private static void BuildEarly()
         {
             if (!CoopSync.InSession || !IsHost || CoopSync.CurrentRun == 0)
@@ -179,9 +276,6 @@ namespace COTLMP.Game
         private static readonly FieldInfo TreasureLayer = AccessTools.Field(typeof(MapConfig), "Treasure");
         private static readonly FieldInfo MiniBossLayer = AccessTools.Field(typeof(MapConfig), "MiniBoss");
 
-        /// <summary>
-        /// The run's floors as MapConfig.ResetLayer lays them out, for a count of the host's
-        /// </summary>
         private static void Floors(MapConfig Config, int Count)
         {
             var First = (MapLayer)FirstFloorLayer.GetValue(null);
@@ -208,19 +302,13 @@ namespace COTLMP.Game
             }
         }
 
-        /* The host's floor count of each of its maps, as it sent it (0: not sent), and the latest */
         private static readonly Dictionary<int, int> HostFloors = new();
         private static int LastHostFloors;
 
-        /// <summary>
-        /// Our run's floors as the host counts them, when we are on the host's run and ours differ
-        /// (a friend who joined on the way never made a map of its own for the run)
-        /// </summary>
         internal static void AlignFloors(string Why)
         {
             if (IsHost || !CoopSync.InSession || LastHostFloors <= 0 || HostRun != CoopSync.CurrentRun)
                 return;
-            /* On a map of our own the floors are our map's */
             if (MapManager.Instance == null || (MapManager.Instance.MapGenerated && !Following))
                 return;
             MapConfig Config = MapManager.Instance.DungeonConfig;
@@ -230,7 +318,7 @@ namespace COTLMP.Game
             Floors(Config, LastHostFloors);
         }
 
-        private static void SendLayout(Map.Map Built)
+        private static void SendLayout(Map.Map Built, uint LayoutVer, int HostAcceptedStop)
         {
             using MemoryStream Stream = new();
             using BinaryWriter Writer = new(Stream);
@@ -241,36 +329,126 @@ namespace COTLMP.Game
             Writer.Write((short)Built.nodes.Count);
             foreach (Node Item in Built.nodes)
                 WriteNode(Writer, Item);
-            /* The run's floors as ours counts them: the death screen draws one room per floor */
             Writer.Write((short)(MapManager.Instance?.DungeonConfig?.layers?.Count ?? 0));
+            /* MC-014 additive tail fields */
+            Writer.Write(LayoutVer);
+            Writer.Write(HostAcceptedStop);
             Writer.Flush();
             SentLayout = Stream.ToArray();
             COTLMP.Network.Network.SendRelay(SentLayout);
             ++LayoutsSent;
-            Plugin.Logger?.LogInfo($"[COOP] Sent map {MapCount} of run {CoopSync.CurrentRun}: {Built.nodes.Count} nodes, {SentLayout.Length} bytes");
+            Plugin.Logger?.LogInfo($"[MC014] Sent host map {MapCount} v{LayoutVer} of run {CoopSync.CurrentRun}: {Built.nodes.Count} nodes, stop={HostAcceptedStop}, {SentLayout.Length}B");
         }
 
-        private static void SendPick(Node Item, int PathStep)
+        private static void SendPickRequest(int RunId, int MapIdx, uint LayoutVer, int ExpectedStep, ulong TxId, ulong NodeSeed, Node Item)
         {
             using MemoryStream Stream = new();
             using BinaryWriter Writer = new(Stream);
             Writer.Write((byte)CoopSync.Kind.Map);
-            Writer.Write((byte)Step.Pick);
-            Writer.Write(CoopSync.CurrentRun);
-            Writer.Write(MapCount);
-            Writer.Write((short)PathStep);
-            Writer.Write(OnHostMap);
+            Writer.Write((byte)Step.PickRequest);
+            Writer.Write(RunId);
+            Writer.Write(MapIdx);
+            Writer.Write(LayoutVer);
+            Writer.Write((short)ExpectedStep);
+            Writer.Write(TxId);
+            Writer.Write(NodeSeed);
+            WriteNode(Writer, Item);
+            Writer.Flush();
+            COTLMP.Network.Network.SendRelay(Stream.ToArray());
+            ++PicksSent;
+            Plugin.Logger?.LogInfo($"[MC014] Guest requested node {Item.point.x},{Item.point.y} ({Item.nodeType}) map={MapIdx} v{LayoutVer} step={ExpectedStep} tx={TxId}");
+        }
+
+        private static void SendPickCommit(in MapPickCommit Commit, Node Item, bool CacheForReplay)
+        {
+            using MemoryStream Stream = new();
+            using BinaryWriter Writer = new(Stream);
+            Writer.Write((byte)CoopSync.Kind.Map);
+            Writer.Write((byte)Step.PickCommit);
+            Writer.Write(Commit.RunId);
+            Writer.Write(Commit.MapIndex);
+            Writer.Write(Commit.LayoutVersion);
+            Writer.Write((short)Commit.MapPathStep);
+            Writer.Write(Commit.AcceptedStop);
+            Writer.Write(Commit.WinnerTxId);
+            Writer.Write(Commit.NodeSeed);
             WriteNode(Writer, Item);
             Writer.Flush();
             byte[] Packet = Stream.ToArray();
-            SentPicks.Add(Packet);
+            if (CacheForReplay)
+                SentCommits.Add(Packet);
             COTLMP.Network.Network.SendRelay(Packet);
             ++PicksSent;
-            Plugin.Logger?.LogInfo($"[COOP] Picked node {Item.point.x},{Item.point.y} ({Item.nodeType}) as step {PathStep} of map {MapCount}");
+            Plugin.Logger?.LogInfo($"[MC014] Host committed node {Commit.NodeX},{Commit.NodeY} ({Item.nodeType}) map={Commit.MapIndex} v{Commit.LayoutVersion} step={Commit.MapPathStep} stop={Commit.AcceptedStop}");
+        }
+
+        private static void SendPickCommit(in MapPickCommit Commit, NodeData Item, bool CacheForReplay)
+        {
+            using MemoryStream Stream = new();
+            using BinaryWriter Writer = new(Stream);
+            Writer.Write((byte)CoopSync.Kind.Map);
+            Writer.Write((byte)Step.PickCommit);
+            Writer.Write(Commit.RunId);
+            Writer.Write(Commit.MapIndex);
+            Writer.Write(Commit.LayoutVersion);
+            Writer.Write((short)Commit.MapPathStep);
+            Writer.Write(Commit.AcceptedStop);
+            Writer.Write(Commit.WinnerTxId);
+            Writer.Write(Commit.NodeSeed);
+            WriteNodeData(Writer, Item);
+            Writer.Flush();
+            byte[] Packet = Stream.ToArray();
+            if (CacheForReplay)
+                SentCommits.Add(Packet);
+            COTLMP.Network.Network.SendRelay(Packet);
+            ++PicksSent;
+            Plugin.Logger?.LogInfo($"[MC014] Host committed guest node {Commit.NodeX},{Commit.NodeY} map={Commit.MapIndex} v{Commit.LayoutVersion} step={Commit.MapPathStep} stop={Commit.AcceptedStop}");
+        }
+
+        private static void SendStateSync()
+        {
+            if (!IsHost || !CoopSync.InSession || Arbiter.RunId == 0 || Arbiter.LayoutVersion == 0)
+                return;
+            MapPathState State = Arbiter.SnapshotState();
+            using MemoryStream Stream = new();
+            using BinaryWriter Writer = new(Stream);
+            Writer.Write((byte)CoopSync.Kind.Map);
+            Writer.Write((byte)Step.StateSync);
+            Writer.Write(State.RunId);
+            Writer.Write(State.MapIndex);
+            Writer.Write(State.LayoutVersion);
+            Writer.Write(State.AcceptedStop);
+            Writer.Write((short)State.MapPathStep);
+            Writer.Write(State.LastNodeX);
+            Writer.Write(State.LastNodeY);
+            Writer.Write(State.LastNodeSeed);
+            Writer.Flush();
+            COTLMP.Network.Network.SendRelay(Stream.ToArray());
+        }
+
+        private static void RequestHostResync(string Reason)
+        {
+            if (IsHost || !CoopSync.InSession || CoopSync.CurrentRun == 0)
+                return;
+            if (Time.unscaledTime - LastResyncRequestedAt < ResyncCooldownSeconds)
+                return;
+            LastResyncRequestedAt = Time.unscaledTime;
+            ++ResyncsRequested;
+            using MemoryStream Stream = new();
+            using BinaryWriter Writer = new(Stream);
+            Writer.Write((byte)CoopSync.Kind.Map);
+            Writer.Write((byte)Step.ResyncRequest);
+            Writer.Write(CoopSync.CurrentRun);
+            Writer.Write(MapCount);
+            Writer.Write(Arbiter.LayoutVersion);
+            Writer.Write(Arbiter.AcceptedStop);
+            Writer.Flush();
+            COTLMP.Network.Network.SendRelay(Stream.ToArray());
+            Plugin.Logger?.LogWarning($"[MC014] Requested host map resync ({Reason}): run={CoopSync.CurrentRun} map={MapCount} v={Arbiter.LayoutVersion} stop={Arbiter.AcceptedStop}");
         }
 
         /// <summary>
-        /// A player (re)joined: the map of our run and the way we went on it.
+        /// A player (re)joined or requested resync: send host layout, committed ledger, and state watermark.
         /// </summary>
         internal static void SendAll()
         {
@@ -278,8 +456,10 @@ namespace COTLMP.Game
                 return;
             if (IsHost && SentLayout != null)
                 COTLMP.Network.Network.SendRelay(SentLayout);
-            foreach (byte[] Packet in SentPicks)
+            foreach (byte[] Packet in SentCommits)
                 COTLMP.Network.Network.SendRelay(Packet);
+            if (IsHost)
+                SendStateSync();
         }
 
         /* WIRE ***************************************************************/
@@ -310,6 +490,32 @@ namespace COTLMP.Game
             }
         }
 
+        private static void WriteNodeData(BinaryWriter Writer, NodeData Item)
+        {
+            Writer.Write((short)Item.X);
+            Writer.Write((short)Item.Y);
+            Writer.Write(Item.Type);
+            Writer.Write(Item.Blueprint ?? "");
+            Writer.Write(Item.Position.x);
+            Writer.Write(Item.Position.y);
+            Writer.Write(Item.Modifier ?? "");
+            Writer.Write(Item.Hidden);
+            Writer.Write(Item.CanBeHidden);
+            Writer.Write(Item.Location);
+            Writer.Write((byte)Item.Incoming.Count);
+            foreach (Point From in Item.Incoming)
+            {
+                Writer.Write((short)From.x);
+                Writer.Write((short)From.y);
+            }
+            Writer.Write((byte)Item.Outgoing.Count);
+            foreach (Point To in Item.Outgoing)
+            {
+                Writer.Write((short)To.x);
+                Writer.Write((short)To.y);
+            }
+        }
+
         private static NodeData ReadNode(BinaryReader Reader)
         {
             NodeData Item = new()
@@ -334,7 +540,7 @@ namespace COTLMP.Game
         }
 
         /// <summary>
-        /// Handles the host's map and the partner's picks.
+        /// Handles host layouts, authoritative pick requests/commits, state syncs, and resync requests.
         /// </summary>
         public static void OnRelay(BinaryReader Reader)
         {
@@ -352,6 +558,8 @@ namespace COTLMP.Game
                     {
                         HostRun = Run;
                         HostLayouts.Clear();
+                        HostLayoutVersions.Clear();
+                        HostLayoutStops.Clear();
                         HostFloors.Clear();
                         LastHostFloors = 0;
                     }
@@ -361,44 +569,191 @@ namespace COTLMP.Game
                         Nodes.Add(ReadNode(Reader));
                     HostLayouts[Index] = Nodes;
                     HostFloors[Index] = Reader.BaseStream.Position + 2 <= Reader.BaseStream.Length ? Reader.ReadInt16() : 0;
+                    uint LayoutVer = Reader.BaseStream.Position + 4 <= Reader.BaseStream.Length ? Reader.ReadUInt32() : (uint)Math.Max(1, Index);
+                    int HostStop = Reader.BaseStream.Position + 4 <= Reader.BaseStream.Length ? Reader.ReadInt32() : 0;
+                    HostLayoutVersions[Index] = LayoutVer;
+                    HostLayoutStops[Index] = HostStop;
                     if (HostFloors[Index] > 0)
                         LastHostFloors = HostFloors[Index];
-                    Plugin.Logger?.LogInfo($"[COOP] Got the host's map {Index} of run {Run}: {Count} nodes, {HostFloors[Index]} floors");
-                    /* Joined into the run on the way (no map of ours made for it): its floors are still the host's */
+                    if (Run == CoopSync.CurrentRun)
+                        Arbiter.AdoptHostLayout(Run, Index, LayoutVer, HostStop);
+                    Plugin.Logger?.LogInfo($"[MC014] Got host map {Index} v{LayoutVer} of run {Run}: {Count} nodes, {HostFloors[Index]} floors, stop={HostStop}");
                     AlignFloors("the host's map came");
                     break;
                 }
 
-                case Step.Pick:
+                case Step.PickRequest:
                 {
-                    int PathStep = Reader.ReadInt16();
-                    bool TheirsShared = Reader.ReadBoolean();
+                    if (!IsHost)
+                        return;
+                    uint ReqLayoutVer = Reader.ReadUInt32();
+                    int ExpectedStep = Reader.ReadInt16();
+                    ulong TxId = Reader.ReadUInt64();
+                    ulong NodeSeed = Reader.ReadUInt64();
                     NodeData Item = ReadNode(Reader);
+
+                    MapPickDecision Decision = Arbiter.SubmitGuestPickRequest(
+                        Run, Index, ReqLayoutVer, ExpectedStep, TxId,
+                        (short)Item.X, (short)Item.Y, NodeSeed,
+                        out MapPickCommit Commit);
+
+                    if (Decision == MapPickDecision.Accepted)
+                    {
+                        if (Run != PartnerPickRun)
+                        {
+                            PartnerPickRun = Run;
+                            PartnerPicks.Clear();
+                        }
+                        PartnerPicks[(Index, Commit.MapPathStep)] = Item;
+                        SendPickCommit(in Commit, Item, CacheForReplay: true);
+                        SendStateSync();
+                    }
+                    else if (Decision == MapPickDecision.ConflictResolvedToWinner)
+                    {
+                        ++Conflicts;
+                        Plugin.Logger?.LogWarning($"[MC014] Resolved simultaneous pick conflict on map={Index} step={ExpectedStep}: host winner {Commit.NodeX},{Commit.NodeY} over guest {Item.X},{Item.Y}");
+                        if (TryBuildNodeDataFromHostMap(Commit.NodeX, Commit.NodeY, out NodeData WinnerData))
+                            SendPickCommit(in Commit, WinnerData, CacheForReplay: false);
+                        SendStateSync();
+                    }
+                    else if (Decision == MapPickDecision.DuplicateIdempotent && Commit.RunId != 0)
+                    {
+                        SendPickCommit(in Commit, Item, CacheForReplay: false);
+                    }
+                    else
+                    {
+                        Plugin.Logger?.LogWarning($"[MC014] Rejected stale/mismatched guest pick ({Decision}): run={Run} map={Index} v={ReqLayoutVer} step={ExpectedStep}; sending full host state");
+                        SendAll();
+                    }
+                    break;
+                }
+
+                case Step.PickCommit:
+                {
+                    if (IsHost)
+                        return;
+                    uint CommitLayoutVer = Reader.ReadUInt32();
+                    int PathStep = Reader.ReadInt16();
+                    int AcceptedStop = Reader.ReadInt32();
+                    ulong WinnerTxId = Reader.ReadUInt64();
+                    ulong NodeSeed = Reader.ReadUInt64();
+                    NodeData Item = ReadNode(Reader);
+
+                    var Commit = new MapPickCommit
+                    {
+                        RunId = Run,
+                        MapIndex = Index,
+                        LayoutVersion = CommitLayoutVer,
+                        MapPathStep = PathStep,
+                        AcceptedStop = AcceptedStop,
+                        WinnerTxId = WinnerTxId,
+                        NodeX = (short)Item.X,
+                        NodeY = (short)Item.Y,
+                        NodeSeed = NodeSeed
+                    };
+
+                    if (!Arbiter.ApplyHostCommitOnGuest(in Commit, out bool NewlyApplied))
+                    {
+                        if (Arbiter.IsDiverged)
+                        {
+                            ++DivergencesDetected;
+                            Plugin.Logger?.LogWarning($"[MC014] Divergence on PickCommit ({Arbiter.DivergenceReason}); requesting host resync");
+                            RequestHostResync(Arbiter.DivergenceReason);
+                        }
+                        return;
+                    }
+
                     if (Run != PartnerPickRun)
                     {
                         PartnerPickRun = Run;
                         PartnerPicks.Clear();
                     }
-                    Plugin.Logger?.LogInfo($"[COOP] The partner went to node {Item.X},{Item.Y} as step {PathStep} of map {Index}{(TheirsShared ? "" : " (on their own map)")}");
-                    /* A pick on a map of their own means nothing on ours */
-                    if (!TheirsShared)
-                        return;
                     PartnerPicks[(Index, PathStep)] = Item;
+                    if (PendingGuestStep == PathStep)
+                        ClearPendingGuestPick();
 
-                    /* We picked that step ourselves already */
-                    Map.Map Current = MapManager.Instance?.CurrentMap;
-                    if (Run == CoopSync.CurrentRun && Index == MapCount && Current != null && PathStep < Current.path.Count)
+                    if (NewlyApplied)
+                        Plugin.Logger?.LogInfo($"[MC014] Applied host commit node {Item.X},{Item.Y} ({(NodeType)Item.Type}) map={Index} v{CommitLayoutVer} step={PathStep} stop={AcceptedStop}");
+                    break;
+                }
+
+                case Step.StateSync:
+                {
+                    if (IsHost)
+                        return;
+                    var HostState = new MapPathState
                     {
-                        Point Ours = Current.path[PathStep];
-                        if (Ours.x != Item.X || Ours.y != Item.Y)
-                        {
-                            ++Conflicts;
-                            Plugin.Logger?.LogWarning($"[COOP] Both picked step {PathStep} of map {Index} at once: we went to {Ours.x},{Ours.y}, the partner to {Item.X},{Item.Y}");
-                        }
+                        RunId = Run,
+                        MapIndex = Index,
+                        LayoutVersion = Reader.ReadUInt32(),
+                        AcceptedStop = Reader.ReadInt32(),
+                        MapPathStep = Reader.ReadInt16(),
+                        LastNodeX = Reader.ReadInt16(),
+                        LastNodeY = Reader.ReadInt16(),
+                        LastNodeSeed = Reader.ReadUInt64()
+                    };
+                    if (Run != CoopSync.CurrentRun)
+                        return;
+                    if (!Arbiter.EvaluateHostStateSync(in HostState, out bool NeedsReconcile) && NeedsReconcile)
+                    {
+                        ++DivergencesDetected;
+                        Plugin.Logger?.LogWarning($"[MC014] Host StateSync detected divergence ({Arbiter.DivergenceReason}); requesting resync");
+                        RequestHostResync(Arbiter.DivergenceReason);
                     }
                     break;
                 }
+
+                case Step.ResyncRequest:
+                {
+                    if (!IsHost)
+                        return;
+                    uint GuestVer = Reader.ReadUInt32();
+                    int GuestStop = Reader.ReadInt32();
+                    Plugin.Logger?.LogInfo($"[MC014] Host received ResyncRequest (run={Run} map={Index} guest_v={GuestVer} guest_stop={GuestStop}); replaying authoritative map + ledger");
+                    SendAll();
+                    break;
+                }
+
+                case Step.Pick:
+                {
+                    /* Backward-compatible read of legacy pick packets if paired with an older peer */
+                    int PathStep = Reader.ReadInt16();
+                    bool TheirsShared = Reader.ReadBoolean();
+                    NodeData Item = ReadNode(Reader);
+                    if (!TheirsShared)
+                        return;
+                    if (Run != PartnerPickRun)
+                    {
+                        PartnerPickRun = Run;
+                        PartnerPicks.Clear();
+                    }
+                    PartnerPicks[(Index, PathStep)] = Item;
+                    break;
+                }
             }
+        }
+
+        private static bool TryBuildNodeDataFromHostMap(short X, short Y, out NodeData Data)
+        {
+            Data = null;
+            Node Found = MapManager.Instance?.CurrentMap?.GetNode(new Point(X, Y));
+            if (Found == null)
+                return false;
+            Data = new NodeData
+            {
+                X = Found.point.x,
+                Y = Found.point.y,
+                Type = (int)Found.nodeType,
+                Blueprint = Found.blueprint != null ? Found.blueprint.name : "",
+                Position = Found.position,
+                Modifier = Found.Modifier != null ? Found.Modifier.name : "",
+                Hidden = Found.Hidden,
+                CanBeHidden = Found.CanBeHidden,
+                Location = (int)Found.DungeonLocation,
+                Incoming = new List<Point>(Found.incoming),
+                Outgoing = new List<Point>(Found.outgoing)
+            };
+            return true;
         }
 
         /* JOINING PLAYER *****************************************************/
@@ -448,9 +803,6 @@ namespace COTLMP.Game
         private static NodeBlueprint FindBlueprint(NodeData Item, Dictionary<string, NodeBlueprint> ByName, MapConfig Config) =>
             ByName.TryGetValue(Item.Blueprint, out NodeBlueprint Found) ? Found : MapManager.GetBlueprint((NodeType)Item.Type, Config);
 
-        /// <summary>
-        /// Puts what the host had for a node into ours
-        /// </summary>
         private static void Fill(Node Target, NodeData Item, NodeBlueprint Blueprint)
         {
             Target.nodeType = (NodeType)Item.Type;
@@ -462,15 +814,11 @@ namespace COTLMP.Game
             Target.DungeonLocation = (FollowerLocation)Item.Location;
         }
 
-        /// <summary>
-        /// The host's map as one of ours, or null if any of its nodes can't be made here
-        /// </summary>
         private static Map.Map Build(List<NodeData> Nodes, MapConfig Config)
         {
             var ByName = Blueprints(Config);
             List<Node> Built = new(Nodes.Count);
 
-            /* The node constructor rolls whether it is hidden: keep the game's random state */
             UnityEngine.Random.State State = UnityEngine.Random.state;
             try
             {
@@ -494,14 +842,14 @@ namespace COTLMP.Game
                 UnityEngine.Random.state = State;
             }
 
-            /* The map screen also reads the nodes layer by layer from the generator */
             GeneratorNodes?.SetValue(null, Built.GroupBy(Item => Item.point.y).OrderBy(Layer => Layer.Key)
                 .Select(Layer => Layer.OrderBy(Item => Item.point.x).ToList()).ToList());
             return new Map.Map(Config.name, Built, new List<Point>());
         }
 
         /// <summary>
-        /// Takes the partner's pick on the map on screen, with the node as they had it
+        /// Applies an authoritative committed pick on the open map overlay.
+        /// Never silently falls back to picking an independent branch if the target node is missing.
         /// </summary>
         private static void Apply(UIAdventureMapOverlayController Overlay, NodeData Item)
         {
@@ -510,8 +858,9 @@ namespace COTLMP.Game
             AdventureMapNode Shown = Target != null ? Overlay.NodeFromPoint(Target.point) : null;
             if (Shown == null)
             {
-                Plugin.Logger?.LogWarning($"[COOP] The partner's pick {Item.X},{Item.Y} isn't on our map, picking alone");
-                PartnerPicks.Remove((MapCount, Current?.path.Count ?? 0));
+                ++DivergencesDetected;
+                Plugin.Logger?.LogWarning($"[MC014] Host committed node {Item.X},{Item.Y} missing on local map {MapCount}; blocking solo fork and requesting resync");
+                RequestHostResync("missing_committed_node");
                 return;
             }
 
@@ -527,7 +876,6 @@ namespace COTLMP.Game
             try
             {
                 Overlay.OnNodeChosen(Shown);
-                /* A node with a price is only unlocked by the first click */
                 if (Current.path.Count == Before)
                     Overlay.OnNodeChosen(Shown);
             }
@@ -537,21 +885,34 @@ namespace COTLMP.Game
             }
             ++PicksApplied;
             OpenMap = null;
-            Plugin.Logger?.LogInfo($"[COOP] Went to the partner's node {Item.X},{Item.Y} ({(NodeType)Item.Type})");
+            Plugin.Logger?.LogInfo($"[MC014] Applied committed node {Item.X},{Item.Y} ({(NodeType)Item.Type}) stop={Stop}");
         }
 
-        /// <summary>
-        /// Our map is open and the partner has picked the way: go there
-        /// </summary>
         private static void Update()
         {
             UIAdventureMapOverlayController Overlay = Open;
             if (Overlay == null || !OnHostMap || !CoopSync.InSession || !PartnerInRun)
                 return;
-            if (Time.unscaledTime - OpenedAt < 1f || Overlay.Map == null)
+            if (Time.unscaledTime - OpenedAt < 0.25f || Overlay.Map == null)
                 return;
-            if (PartnerPicks.TryGetValue((MapCount, Overlay.Map.path.Count), out NodeData Item))
+
+            int CurrentStep = Overlay.Map.path.Count;
+            if (PartnerPicks.TryGetValue((MapCount, CurrentStep), out NodeData Item))
+            {
                 Apply(Overlay, Item);
+                return;
+            }
+
+            /* Bounded retry for an unacknowledged guest pick request */
+            if (!IsHost && PendingGuestNode != null && PendingGuestStep == CurrentStep &&
+                PendingGuestRetries < MaxPendingPickRetries &&
+                Time.unscaledTime - PendingGuestSentAt >= PendingPickRetryInterval)
+            {
+                PendingGuestSentAt = Time.unscaledTime;
+                ++PendingGuestRetries;
+                ulong Seed = ComputeNodeSeed(CoopSync.CurrentRun, MapCount, PendingGuestNode);
+                SendPickRequest(CoopSync.CurrentRun, MapCount, Arbiter.LayoutVersion, PendingGuestStep, PendingGuestTxId, Seed, PendingGuestNode);
+            }
         }
 
         private sealed class MapOverlay : MonoBehaviour
@@ -588,37 +949,27 @@ namespace COTLMP.Game
                 Following = false;
                 if (HostRun != CoopSync.CurrentRun || !HostLayouts.TryGetValue(MapCount, out List<NodeData> Nodes))
                 {
-                    Plugin.Logger?.LogWarning($"[COOP] No map {MapCount} from the host for run {CoopSync.CurrentRun}, using our own");
+                    Plugin.Logger?.LogWarning($"[MC014] No host map {MapCount} for run {CoopSync.CurrentRun} yet; requesting resync");
+                    RequestHostResync("missing_host_layout");
                     return true;
                 }
 
                 Map.Map Built;
                 try
                 {
-                    /*
-                     * What the game's own map making does first, which taking the host's skips: the
-                     * floors of this run counted again (the death screen draws one room per floor,
-                     * the leader's floor is the last) and the config the map's lookups read. The count
-                     * comes from the layer, the place and the save, so it comes out as the host's
-                     */
                     MapConfig Config = __instance.DungeonConfig;
                     if (Config != null)
                     {
                         if (Config.RegenerateOnGenerateMap)
                             Config.ResetLayer();
                         MapGenerator.config = Config;
-                        /* The kinds a node can be rerolled to (a tarot's reshuffle, a map's randomiser): without them the reroll throws and the map never closes */
                         RandomNodesField?.SetValue(null, Config.nodeBlueprints.Select(Blueprint => Blueprint.nodeType).ToList());
                         int Ours = Config.layers.Count;
-                        if (!Config.RegenerateOnGenerateMap)
-                            Plugin.Logger?.LogInfo($"[COOP] The run's floors are laid out by hand ({Ours}): left as they are");
-                        else if (HostFloors.TryGetValue(MapCount, out int Theirs) && Theirs > 0 && Theirs != Ours)
+                        if (Config.RegenerateOnGenerateMap && HostFloors.TryGetValue(MapCount, out int Theirs) && Theirs > 0 && Theirs != Ours)
                         {
                             Plugin.Logger?.LogWarning($"[COOP] The host's run has {Theirs} floors, ours counted {Ours}: taking the host's");
                             Floors(Config, Theirs);
                         }
-                        else
-                            Plugin.Logger?.LogInfo($"[COOP] The run has {Ours} floors (the host's {(HostFloors.TryGetValue(MapCount, out int Told) && Told > 0 ? Told.ToString() : "not told")})");
                     }
                     Built = Build(Nodes, __instance.DungeonConfig);
                 }
@@ -634,8 +985,11 @@ namespace COTLMP.Game
                 __instance.MapGenerated = true;
                 __result = Built;
                 Following = true;
+                uint AdoptedVer = HostLayoutVersions.TryGetValue(MapCount, out uint v) ? v : (uint)Math.Max(1, MapCount);
+                int AdoptedStop = HostLayoutStops.TryGetValue(MapCount, out int s) ? s : 0;
+                Arbiter.AdoptHostLayout(CoopSync.CurrentRun, MapCount, AdoptedVer, AdoptedStop);
                 ++LayoutsAdopted;
-                Plugin.Logger?.LogInfo($"[COOP] Took the host's map {MapCount}: {Built.nodes.Count} nodes");
+                Plugin.Logger?.LogInfo($"[MC014] Adopted host map {MapCount} v{AdoptedVer}: {Built.nodes.Count} nodes, stop={AdoptedStop}");
                 return false;
             }
 
@@ -647,7 +1001,9 @@ namespace COTLMP.Game
                     return;
                 try
                 {
-                    SendLayout(__result);
+                    uint LayoutVer = Arbiter.BeginHostLayout(CoopSync.CurrentRun, MapCount);
+                    SendLayout(__result, LayoutVer, Arbiter.AcceptedStop);
+                    SendStateSync();
                 }
                 catch (Exception e)
                 {
@@ -656,30 +1012,56 @@ namespace COTLMP.Game
             }
 
             [HarmonyPatch(typeof(MapManager), nameof(MapManager.AddNodeToPath))]
-            [HarmonyPostfix]
-            private static void NodeAdded()
+            [HarmonyPrefix]
+            private static void AddNodeToPathPrefix(MapManager __instance, out int __state)
             {
-                if (StopRun != CoopSync.CurrentRun)
-                {
-                    StopRun = CoopSync.CurrentRun;
-                    Stops = 0;
-                }
-                ++Stops;
+                __state = __instance?.CurrentMap?.path?.Count ?? -1;
             }
 
+            /// <summary>
+            /// MC-014 idempotent post-mutation commit: only advances authoritative Stop when
+            /// CurrentMap.path.Count actually increased on a verified node addition.
+            /// Duplicate callbacks and no-ops never drift Stop.
+            /// </summary>
             [HarmonyPatch(typeof(MapManager), nameof(MapManager.AddNodeToPath))]
-            [HarmonyPrefix]
-            private static void AddNodeToPath(MapManager __instance, Node mapNode)
+            [HarmonyPostfix]
+            private static void AddNodeToPathPostfix(MapManager __instance, Node mapNode, int __state)
             {
-                if (!CoopSync.InSession || ApplyingPartner || CoopSync.CurrentRun == 0 || mapNode == null || __instance.CurrentMap == null)
+                int After = __instance?.CurrentMap?.path?.Count ?? -1;
+                if (__state < 0 || After <= __state || mapNode == null)
                     return;
-                try
+
+                int Run = CoopSync.CurrentRun;
+                if (!CoopSync.InSession || Run == 0)
                 {
-                    SendPick(mapNode, __instance.CurrentMap.path.Count);
+                    if (SoloStopRun != Run)
+                    {
+                        SoloStopRun = Run;
+                        SoloStops = 0;
+                    }
+                    ++SoloStops;
+                    return;
                 }
-                catch (Exception e)
+
+                if (IsHost)
                 {
-                    Plugin.Logger?.LogWarning($"[COOP] Sending the map pick failed: {e.Message}");
+                    if (Arbiter.RunId != Run || Arbiter.LayoutVersion == 0)
+                        Arbiter.BeginHostLayout(Run, Math.Max(1, MapCount));
+
+                    ulong Seed = ComputeNodeSeed(Run, MapCount, mapNode);
+                    if (Arbiter.TryCommitHostLocalPick(
+                            Run, MapCount, __state, After,
+                            (short)mapNode.point.x, (short)mapNode.point.y, Seed,
+                            out MapPickCommit Commit, out MapPickDecision Decision))
+                    {
+                        SendPickCommit(in Commit, mapNode, CacheForReplay: true);
+                        SendStateSync();
+                    }
+                    else if (Decision == MapPickDecision.ConflictResolvedToWinner && Commit.RunId != 0)
+                    {
+                        ++Conflicts;
+                        SendStateSync();
+                    }
                 }
             }
 
@@ -693,18 +1075,41 @@ namespace COTLMP.Game
             }
 
             /// <summary>
-            /// A click on a way the partner already took for this step goes their way instead
+            /// Single pending-pick resolution (MC-014):
+            /// - If host already committed this step, apply the host's canonical node.
+            /// - If guest clicks first while paired on host map, submit PickRequest to host
+            ///   and wait for authoritative PickCommit instead of racing/forking locally.
             /// </summary>
             [HarmonyPatch(typeof(UIAdventureMapOverlayController), nameof(UIAdventureMapOverlayController.OnNodeChosen))]
             [HarmonyPrefix]
-            private static bool OnNodeChosen(UIAdventureMapOverlayController __instance)
+            private static bool OnNodeChosen(UIAdventureMapOverlayController __instance, AdventureMapNode node)
             {
                 if (ApplyingPartner || !OnHostMap || !CoopSync.InSession || __instance != OpenMap || !OpenInteractive || __instance.Map == null)
                     return true;
-                if (!PartnerPicks.TryGetValue((MapCount, __instance.Map.path.Count), out NodeData Item))
-                    return true;
-                Apply(__instance, Item);
-                return false;
+
+                int StepNow = __instance.Map.path.Count;
+                if (PartnerPicks.TryGetValue((MapCount, StepNow), out NodeData Committed))
+                {
+                    Apply(__instance, Committed);
+                    return false;
+                }
+
+                if (!IsHost && PartnerInRun && node?.MapNode != null && Arbiter.LayoutVersion > 0)
+                {
+                    if (Arbiter.TryBeginGuestPickRequest(CoopSync.CurrentRun, MapCount, StepNow, out ulong TxId))
+                    {
+                        PendingGuestNode = node.MapNode;
+                        PendingGuestStep = StepNow;
+                        PendingGuestTxId = TxId;
+                        PendingGuestSentAt = Time.unscaledTime;
+                        PendingGuestRetries = 0;
+                        ulong Seed = ComputeNodeSeed(CoopSync.CurrentRun, MapCount, node.MapNode);
+                        SendPickRequest(CoopSync.CurrentRun, MapCount, Arbiter.LayoutVersion, StepNow, TxId, Seed, node.MapNode);
+                    }
+                    return false;
+                }
+
+                return true;
             }
         }
     }

@@ -1,4 +1,4 @@
-/*
+﻿/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod (MultiCult M2 Shadow Dev Fork)
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Versioning class file
@@ -23,8 +23,8 @@ namespace COTLMP.Data
         public const string UpstreamCotlMpGuid = "geob99.cotl.cotlmp";
         public const string CotlMpGuid = "codebuni.cotl.multicult.dev";
         public const string CotlMpName = "MultiCult (M2 Shadow Dev)";
-        public const string CotlMpVer = "0.9.5.4";
-        public const string BuildIdentity = "0.9.5-exp.4";
+        public const string CotlMpVer = "0.9.5.5";
+        public const string BuildIdentity = "0.9.5-exp.5";
     }
 }
 

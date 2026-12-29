@@ -384,14 +384,20 @@ namespace COTLMP.Game
                     if (DataManager.Instance == null)
                         break;
                     Doing = Member.Name;
+                    if (ProgressionPolicy.FirstStoneMember(Member.Name) && DoctrineStoneSync.NativeBusy) continue;
                     try
                     {
                         byte[] Packed = DataBytes(Member, true);
                         RecordData(Index, Packed);
-                        if ((Member.Name == "UnlockBaseTeleporter" && Hosting) || !AgreedData.TryGetValue(Member.Name, out byte[] Was) || !Same(Was, Packed))
+                        if ((Hosting && (Member.Name == "UnlockBaseTeleporter" || (Back && ProgressionPolicy.FirstStoneMember(Member.Name)) || ProgressionPolicy.HostOnlyStoneMember(Member.Name, !DataManager.Instance.FirstDoctrineStone))) || !AgreedData.TryGetValue(Member.Name, out byte[] Was) || !Same(Was, Packed))
                         {
                             AgreedData[Member.Name] = Packed;
-                            if (RecruitTravelPolicy.PublishData(Back, Member.Name, Hosting))
+                            if (ProgressionPolicy.FirstStoneMember(Member.Name)
+                                ? (!DoctrineStoneSync.NativeBusy && ((Hosting && Back) ||
+                                    (RecruitTravelPolicy.PublishData(false, Member.Name, Hosting) &&
+                                     (Hosting || !ProgressionPolicy.HostOnlyStoneMember(Member.Name,
+                                         !DataManager.Instance.FirstDoctrineStone)))))
+                                : RecruitTravelPolicy.PublishData(Back, Member.Name, Hosting))
                                 Changed.Add((Member.Name, Packed));
                         }
                     }
@@ -642,6 +648,14 @@ namespace COTLMP.Game
                 if (Member == "UnlockBaseTeleporter" && !RecruitTravelPolicy.AcceptUnlock(Hosting))
                     continue; // native host progression controls this reversible tutorial gate
                 object Taken = HostSave.Unpack(MemberType(Info), Packed);
+                if (!ProgressionPolicy.AcceptStoneMember(Member, Hosting,
+                    !DataManager.Instance.FirstDoctrineStone, DoctrineStoneSync.NativeBusy))
+                    continue;
+                if (Hosting && Member == "DoctrineStoneTotalCount" && Taken is int peerTotal && peerTotal < DataManager.Instance.DoctrineStoneTotalCount) continue;
+                if (Hosting && !DataManager.Instance.WinterModeActive && !DataManager.Instance.SurvivalModeActive &&
+                    (Member == "HasPerformedRitual" || Member == "ShowLoyaltyBars" || Member == "OnboardingFinished") &&
+                    Taken is bool next && !next && Get(Info, DataManager.Instance) is bool earned && earned)
+                    continue; // a stale mirror cannot undo an already earned host milestone
                 if (Member == "DiscoveredLocations" && Taken is List<FollowerLocation> Discovered)
                 {
                     // Preserve locally discovered destinations; only replay explicitly received native discoveries.

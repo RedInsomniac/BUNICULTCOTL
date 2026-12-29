@@ -1,4 +1,4 @@
-/*
+﻿/*
  * PROJECT:     Cult of the Lamb Multiplayer Mod
  * LICENSE:     MIT (https://spdx.org/licenses/MIT)
  * PURPOSE:     Shared dungeon runs: same layout for both players and shared enemy health
@@ -138,7 +138,8 @@ namespace COTLMP.Game
             /* CoopSync: shielded enemy shield break sync */
             ShieldBroken = 58,
             /* SharedTarot: chest/boss TarotCustomTarget & RelicCustomTarget unlock/grant sync */
-            UnlockDrop = 59
+            UnlockDrop = 59,
+            DoctrineStone = 60
         }
 
         /// <summary>
@@ -479,6 +480,10 @@ namespace COTLMP.Game
 
                 case Kind.UnlockDrop:
                     SharedTarot.OnUnlockDrop(Reader);
+                    break;
+
+                case Kind.DoctrineStone:
+                    DoctrineStoneSync.OnRelay(From, Reader);
                     break;
 
                 case Kind.UpdateSuggest:

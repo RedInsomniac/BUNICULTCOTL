@@ -19,7 +19,7 @@ namespace COTLMP.Game
 
         internal static IEnumerator Watch()
         {
-            float quietSince = -1f, localQuietSince = -1f, frozenSince = -1f, reportAt = 0f;
+            float quietSince = -1f, localQuietSince = -1f, frozenSince = -1f, reportAt = 0f, progressionQuietSince = -1f;
             bool repaired = false;
             // MoveBackInFunction calls StopAllCoroutines and takes one second to finish.
             // Don't restart it each watchdog tick; verify real state after three seconds.
@@ -33,9 +33,11 @@ namespace COTLMP.Game
             while (true)
             {
                 yield return new WaitForSecondsRealtime(1f);
+                try { DoctrineStoneSync.Tick(); }
+                catch (Exception e) { Plugin.Logger?.LogWarning("[MC021] Native stone reconciliation failed: " + e.Message); }
                 if (!CoopSync.InSession || !CultSync.IsReady || DataManager.Instance == null)
                 {
-                    quietSince = localQuietSince = frozenSince = -1f;
+                    quietSince = localQuietSince = frozenSince = progressionQuietSince = -1f;
                     repaired = false; lastDay = -1; lastMinute = -1f; lastMovedAt = -1000f;
                     lastSeason = lastWeather = lastSeasonTs = lastWinterSev = int.MinValue;
                     lastSeasonSentAt = -1000f;
@@ -82,6 +84,29 @@ namespace COTLMP.Game
                     // Do not confuse a remote transition with a local dialogue or a follower in their hands.
                     bool localSafe = CultClockPolicy.LocalFreePlay(baseScene, alive, moving, !inIntro, !transition,
                         !letterbox, !conversation, !holding, Time.timeScale > 0f, hudVisible, !menu, !altar, friendHands == 0);
+                    // The native ritual callbacks complete the quest before marking the ritual.
+                    // A completed loyalty/map reveal may therefore leave the permission false.
+                    // Recover only the earned gate, outside either player's active scene.
+                    if (!localSafe) progressionQuietSince = -1f;
+                    else if (progressionQuietSince < 0f) progressionQuietSince = now;
+                    float progressionStable = progressionQuietSince < 0f ? 0f : now - progressionQuietSince;
+                    bool earlyGate = ObjectiveManager.GroupExists("Objectives/GroupTitles/GoToDungeon", false) ||
+                        ObjectiveManager.GroupExists("Objectives/GroupTitles/WarmCult", false) ||
+                        ObjectiveManager.GroupExists("Objectives/GroupTitles/Temple", false);
+                    if (ProgressionPolicy.RestoreMap(CultSync.Hosting, localSafe, progressionStable, !data.UnlockBaseTeleporter,
+                        data.HasPerformedRitual, data.OnboardingFinished, data.ShowLoyaltyBars, data.FirstDoctrineStone,
+                        data.DiscoveredLocations != null && data.DiscoveredLocations.Contains(FollowerLocation.Hub1_RatauOutside),
+                        data.DiscoveredLocations?.Count ?? 0, data.WinterModeActive || data.SurvivalModeActive, earlyGate))
+                    {
+                        data.UnlockBaseTeleporter = true;
+                        Plugin.Logger?.LogWarning("[MC021] Restored earned native map permission after completed ritual and Ratau reveal.");
+                    }
+                    if (ProgressionPolicy.RestoreDoctrineUi(CultSync.Hosting, localSafe, progressionStable,
+                        data.FirstDoctrineStone, data.DoctrineStoneTotalCount, data.DoctrineCurrentCount, data.CompletedDoctrineStones))
+                    {
+                        data.FirstDoctrineStone = true;
+                        Plugin.Logger?.LogWarning("[MC021] Restored earned first doctrine UI gate from completed stone.");
+                    }
                     bool safe = localSafe && RoomSync.PartnerPlace == "Base Biome 1";
                     if (!safe || !paused) quietSince = -1f;
                     else if (quietSince < 0f) quietSince = now;
@@ -176,7 +201,7 @@ namespace COTLMP.Game
                 catch (Exception e)
                 {
                     Plugin.Logger?.LogWarning("[CLOCK] Reading clock state failed: " + e.Message);
-                    quietSince = localQuietSince = frozenSince = -1f;
+                    quietSince = localQuietSince = frozenSince = progressionQuietSince = -1f;
                 }
             }
         }
@@ -235,4 +260,3 @@ namespace COTLMP.Game
         }
     }
 }
-
